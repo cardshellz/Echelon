@@ -26,14 +26,84 @@ const OMS_SCHEMA_SRC = readFileSync(
 describe("ops-health.service :: fulfillment alert severity", () => {
   it("preserves unrelated health evidence when the bounded writeback observer fails", async () => {
     const execute = vi.fn(async (_query: unknown) => ({ rows: [{ count: 0 }] }));
-    const health = await getOmsOpsHealth(withWritebackObserver({ execute }, () => {
+    const observe = vi.fn(() => {
       throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+    });
+    const health = await getOmsOpsHealth(withWritebackObserver({ execute }, observe));
+    expect(observe).toHaveBeenCalledOnce();
+    expect(health.canonicalWriteback).not.toBeNull();
+    expect(health.issues).toContainEqual(expect.objectContaining({
+      code: "OMS_FLOW_CHECK_FAILED", count: 1,
+      sample: [{ check: "SHOPIFY_SHIPMENT_FULFILLMENT_NOT_PUSHED", error: "canceling statement due to statement timeout" }],
     }));
+    expect(health.issues).not.toContainEqual(expect.objectContaining({ code: "SHOPIFY_SHIPMENT_FULFILLMENT_NOT_PUSHED" }));
     expect(health.channelWriteback).toBeNull();
     expect(health.issues).toContainEqual(expect.objectContaining({ code: "CHANNEL_WRITEBACK_HEALTH_UNAVAILABLE", count: 1 }));
     expect(health.issues).not.toContainEqual(expect.objectContaining({ code: "CHANNEL_WRITEBACK_MASKED_SPLIT" }));
     expect(health.status).toBe("critical");
     expect(execute).toHaveBeenCalled();
+  });
+
+  it("shares one post-fan-out observation but retains the independent Shopify oldest-ten sample", async () => {
+    let inFlight = 0;
+    let reads = 0;
+    const execute = vi.fn(async (_query: unknown) => {
+      inFlight++;
+      // Exercise actual route orchestration with asynchronous independent reads.
+      await Promise.resolve();
+      inFlight--;
+      reads++;
+      return { rows: [{ count: 0 }] };
+    });
+    const oldest = (provider: string, start: number, length: number) => Array.from({ length }, (_, i) => ({
+      shipment_id: start + i, provider, state: "missing", shipped_at: "2026-12-20T12:00:00.000Z",
+    }));
+    const all = oldest("ebay", 1, 50);
+    const shopify = oldest("shopify", 1001, 10);
+    const observe = vi.fn((text: string, params: unknown[]) => {
+      expect(inFlight).toBe(0);
+      expect(reads).toBeGreaterThan(60);
+      expect(text).toContain("shopify_sample AS");
+      expect(text).toContain("WHERE provider = 'shopify' ORDER BY shipped_at ASC, shipment_id ASC LIMIT 10");
+      expect(params).toContain(14);
+      expect(params).toContain(50);
+      return { rows: [{
+        summary: [
+          { provider: "ebay", shipped: 60, complete: 0, missing: 60 },
+          { provider: "shopify", shipped: 21, complete: 5, missing: 16 },
+        ],
+        exceptions: all, shopify_exceptions: shopify,
+      }] };
+    });
+    const observeCanonical = vi.fn(() => ({ rows: [{
+      canonical_summary: { scopes: 0, complete: 0, unconfirmed: 0, retrying: 0, dead: 0, review: 0, missing: 0 },
+      unresolved_identity_items: 0, canonical_exceptions: [],
+    }] }));
+    const health = await getOmsOpsHealth(withWritebackObserver({ execute }, observe, observeCanonical));
+    expect(observe).toHaveBeenCalledOnce();
+    expect(observeCanonical).toHaveBeenCalledOnce();
+    expect(health.channelWriteback?.exceptions.map(row => row.shipment_id)).toEqual(all.map(row => row.shipment_id));
+    expect(health.channelWriteback?.missing).toBe(76);
+    expect(health.issues).toContainEqual(expect.objectContaining({
+      code: "SHOPIFY_SHIPMENT_FULFILLMENT_NOT_PUSHED", count: 16,
+      sample: shopify.map(row => ({ ...row, shipped_at: new Date(row.shipped_at) })),
+    }));
+  });
+
+  it("treats an incomplete Shopify-specific shared sample as unavailable in both views", async () => {
+    const execute = vi.fn(async (_query: unknown) => ({ rows: [{ count: 0 }] }));
+    const observe = vi.fn(() => ({ rows: [{
+      summary: [{ provider: "shopify", shipped: 1, complete: 0, missing: 1 }],
+      exceptions: [{ provider: "shopify", shipment_id: 1 }], shopify_exceptions: [],
+    }] }));
+    const health = await getOmsOpsHealth(withWritebackObserver({ execute }, observe));
+    expect(observe).toHaveBeenCalledOnce();
+    expect(health.channelWriteback).toBeNull();
+    expect(health.canonicalWriteback).not.toBeNull();
+    expect(health.issues).toContainEqual(expect.objectContaining({ code: "CHANNEL_WRITEBACK_HEALTH_UNAVAILABLE" }));
+    expect(health.issues).toContainEqual(expect.objectContaining({ code: "OMS_FLOW_CHECK_FAILED", sample: [
+      { check: "SHOPIFY_SHIPMENT_FULFILLMENT_NOT_PUSHED", error: "Channel writeback health returned incomplete Shopify sample" },
+    ] }));
   });
 
   it("distinguishes canonical package evidence and leaves an unavailable lane unknown", async () => {

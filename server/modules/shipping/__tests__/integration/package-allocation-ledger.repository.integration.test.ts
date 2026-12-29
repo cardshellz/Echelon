@@ -36,7 +36,7 @@ import {
 import { createFulfillmentPushService } from "../../../oms/application/fulfillment-push.service";
 import { createShopifyLabelLifecycleRepository } from "../../../oms/infrastructure/shopify-label-lifecycle.repository";
 import { createShopifyLabelLifecycleService } from "../../../oms/application/shopify-label-lifecycle.service";
-import { findChannelWritebackCandidates, findBoundedChannelWritebackCandidates, getBoundedChannelWritebackHealth, getBoundedCanonicalWritebackHealth, findBoundedHistoricalWritebackPage, getHistoricalWritebackCursor } from "../../../oms/application/channel-writeback.service";
+import { findChannelWritebackCandidates, findBoundedChannelWritebackCandidates, getBoundedChannelWritebackHealth, getBoundedOpsChannelWritebackHealth, getBoundedCanonicalWritebackHealth, findBoundedHistoricalWritebackPage, getHistoricalWritebackCursor } from "../../../oms/application/channel-writeback.service";
 import { runFulfillmentSweep } from "../../../oms/application/fulfillment-sweeper.scheduler";
 import { sql } from "drizzle-orm";
 import { currentPushedShipmentItemQuantitySql } from "../../../oms/infrastructure/channel-fulfillment-package-coverage.sql";
@@ -7382,11 +7382,20 @@ describeWithDisposableDb("Package allocation ledger PostgreSQL guarantees", () =
     `);
     const expected = Array.from({ length: count }, (_, i) => i + 1).filter(n=>n%2!==0);
     const missing = expected.filter(n=>n%3!==0 && n%7!==0);
+    const scopedShopifyStart = performance.now();
+    const scopedShopify = await getBoundedChannelWritebackHealth(getTestDb(), {windowDays:14,sampleLimit:10,provider:"shopify"});
+    console.info("writeback scoped Shopify 14d / 10 elapsed_ms", Math.round(performance.now()-scopedShopifyStart), "shipped", scopedShopify.shipped, "missing", scopedShopify.missing);
     const started = performance.now();
     const result = await getBoundedChannelWritebackHealth(getTestDb(), { windowDays: 14 });
     expect(result).toMatchObject({shipped:expected.length,missing:missing.length,complete:expected.length-missing.length,
       masked:missing.filter(n=>n%3===1).length,retrying:missing.filter(n=>n%17===1).length,dead:missing.filter(n=>n%17===0).length});
     console.info("writeback production-scale health elapsed_ms",Math.round(performance.now()-started));
+    const sharedStarted = performance.now();
+    const shared = await getBoundedOpsChannelWritebackHealth(getTestDb());
+    console.info("writeback production-scale shared health elapsed_ms", Math.round(performance.now()-sharedStarted));
+    expect(shared.health.byProvider).toEqual(result.byProvider);
+    expect(shared.health.exceptions).toEqual(result.exceptions);
+    expect(shared.shopifyFlow).toEqual({ count: scopedShopify.missing, sample: scopedShopify.exceptions });
     const historical = await findBoundedChannelWritebackCandidates(getTestDb(), {maxAgeDays:null,minAgeDays:30,limit:100,excludePendingRetries:true});
     expect(historical).toHaveLength(100);
     expect(historical.every(row=>!row.pending_retry && new Date(row.shipped_at!).getTime() < Date.now()-30*86400_000)).toBe(true);
@@ -7408,6 +7417,29 @@ describeWithDisposableDb("Package allocation ledger PostgreSQL guarantees", () =
       unconfirmed:canonicalIds.filter(n=>n%7!==0).length});
 
   }, 120_000);
+
+  it("preserves exact provider counts and Shopify's oldest ten when eBay fills the global oldest fifty", async () => {
+    await seedWritebackWorkload(pool, 80, "ebay", false);
+    await pool.query(`
+      UPDATE oms.oms_orders SET channel_id=9002 WHERE id>10060;
+      UPDATE oms.oms_order_lines SET fulfillment_provider='shopify' WHERE order_id>10060;
+      ANALYZE;
+    `);
+    const scoped = await getBoundedChannelWritebackHealth(getTestDb(), { windowDays: 14, sampleLimit: 10, provider: "shopify" });
+    const all = await getBoundedChannelWritebackHealth(getTestDb(), { windowDays: 14, sampleLimit: 50 });
+    const shared = await getBoundedOpsChannelWritebackHealth(getTestDb());
+    expect(shared.health.byProvider).toEqual(all.byProvider);
+    expect(shared.health.byProvider).toMatchObject([
+      { provider: "ebay", shipped: 60, missing: 60 },
+      { provider: "shopify", shipped: 20, missing: 20 },
+    ]);
+    expect(shared.health.exceptions).toEqual(all.exceptions);
+    expect(shared.health.exceptions.every(row => row.provider === "ebay")).toBe(true);
+    expect(shared.health.exceptions).toHaveLength(50);
+    expect(shared.shopifyFlow.count).toBe(scoped.missing);
+    expect(shared.shopifyFlow.sample).toEqual(scoped.exceptions);
+    expect(shared.shopifyFlow.sample.map(row => row.shipment_id)).toEqual(Array.from({ length: 10 }, (_, i) => 10061+i));
+  });
 
   it("observes twelve dispatched canonical packages behind a queued legacy parent without legacy replay", async () => {
     await seedWritebackWorkload(pool, 2, "shopify", false);

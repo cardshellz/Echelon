@@ -119,6 +119,40 @@ describe("oms-flow-reconciliation.service", () => {
     expect(db.execute).toHaveBeenCalledTimes(20);
   });
 
+  it("runs the standalone Shopify detector once alongside independent flow reads", async () => {
+    let inFlight = 0;
+    let releaseReads!: () => void;
+    const gate = new Promise<void>(resolve => { releaseReads = resolve; });
+    const execute = vi.fn(async (_query: unknown) => {
+      inFlight++;
+      await gate;
+      inFlight--;
+      return countRows(0);
+    });
+    const observation = vi.fn((text: string, params: unknown[]) => {
+      expect(inFlight).toBe(20);
+      expect(text).not.toContain("shopify_sample AS");
+      expect(params).toContain("shopify");
+      expect(params).toContain(14);
+      expect(params).toContain(10);
+      return { rows: [{
+        summary: [{ provider: "shopify", shipped: 12, missing: 12 }],
+        exceptions: Array.from({ length: 10 }, (_, i) => ({ provider: "shopify", shipment_id: i+1 })),
+      }] };
+    });
+    const pending = collectOmsFlowReconciliationIssues(withWritebackObserver({ execute }, observation));
+    try {
+      await vi.waitFor(() => expect(observation).toHaveBeenCalledOnce(), { timeout: 1000 });
+    } finally {
+      releaseReads();
+    }
+    const issues = await pending;
+    expect(issues).toContainEqual(expect.objectContaining({
+      code: "SHOPIFY_SHIPMENT_FULFILLMENT_NOT_PUSHED", count: 12,
+      sample: expect.arrayContaining([{ shipment_id: 1, provider: "shopify", shipped_at: undefined }]),
+    }));
+  });
+
   it("returns critical OMS/WMS and shipment drift issues with samples", async () => {
     const { execute } = checkDb({
       OMS_FINAL_WMS_ACTIVE: { count: 2, sample: [{ oms_order_id: 1 }] },
