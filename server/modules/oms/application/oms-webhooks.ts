@@ -89,6 +89,7 @@ import {
   ingestAndRoute,
 } from "./channel-order-ingest-and-route";
 import { logger } from "../../../platform/observability/logger";
+import { SHOPIFY_UPDATE_FAILURE_HEADER, shopifyUpdateFailure, type ShopifyUpdateFailureStage } from "./shopify-update-failure";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -706,7 +707,12 @@ export function registerOmsWebhooks(
   ): Promise<void> {
     if (isInternalRetry(req)) {
       if (!res.headersSent) {
-        res.status(500).send(args.error?.message || "webhook retry failed");
+        if (args.topic === "orders/updated") {
+          res.setHeader(SHOPIFY_UPDATE_FAILURE_HEADER, args.error.message);
+          res.status(500).send("webhook retry failed");
+        } else {
+          res.status(500).send(args.error?.message || "webhook retry failed");
+        }
       }
       return;
     }
@@ -839,7 +845,13 @@ export function registerOmsWebhooks(
       await markWebhookProcessing(db, receipt.id);
       return { receipt, shouldProcess: true };
     } catch (err: any) {
-      logger.error("oms.webhooks", { message: `${LOG_PREFIX} ${topic} inbox write failed: ${err?.message ?? String(err)}` });
+      if (topic === "orders/updated") {
+        const diagnostic = shopifyUpdateFailure("inbox", err);
+        logger.error("oms.webhooks", { topic, diagnostic });
+        if (isInternalRetry(req) && !res.headersSent) res.setHeader(SHOPIFY_UPDATE_FAILURE_HEADER, diagnostic);
+      } else {
+        logger.error("oms.webhooks", { message: `${LOG_PREFIX} ${topic} inbox write failed: ${err?.message ?? String(err)}` });
+      }
       if (!res.headersSent) {
         res.status(500).send("webhook inbox unavailable");
       }
@@ -992,11 +1004,13 @@ export function registerOmsWebhooks(
     const externalOrderId = getExternalOrderId(shopifyOrder);
     logger.info("oms.webhooks", { message: `${LOG_PREFIX} orders/updated → ${shopifyOrder.name || externalOrderId}` });
 
+    let stage: ShopifyUpdateFailureStage = "channel";
     try {
       const channelId = await getChannelId(req, shopifyOrder);
       if (!channelId) throw new Error("Unknown Shopify channel domain");
 
       // Find or create existing OMS order via ingestOrder (UPSERT behavior)
+      stage = "ingest";
       const orderData = {
         ...mapShopifyOrderToOrderData(shopifyOrder),
         sourceTopic: "orders/updated",
@@ -1004,10 +1018,13 @@ export function registerOmsWebhooks(
         sourceInboxId: inbox.receipt.id,
       };
       const existing = await omsService.ingestOrder(channelId, externalOrderId, orderData);
+      stage = "edit_guard";
       if ((await db.transaction((tx: any) => guardOrderEditShopifyIngress(tx,existing.id,shopifyOrder,new Date()))).skipOrder) {
+        stage = "inbox_success";
         await markInboxSucceeded(inbox.receipt); acknowledgeProcessed(req,res); return;
       }
 
+      stage = "payment";
       const nextShipTo = canonicalShipToFromShopifyUpdate(shopifyOrder, existing);
       const now = new Date();
       // Shopify's own statement that the order is fully paid for its current
@@ -1033,6 +1050,7 @@ export function registerOmsWebhooks(
       // keeps a late, older webhook from regressing them (the line ledger
       // guards quantities the same way via channel_quantity_updated_at).
       // Without a version the payload cannot be ordered, so money is left as is.
+      stage = "money";
       const channelVersion = shopifyOrder.updated_at ? new Date(shopifyOrder.updated_at) : null;
       const hasChannelVersion = channelVersion !== null && Number.isFinite(channelVersion.getTime());
       if (hasChannelVersion) {
@@ -1051,6 +1069,7 @@ export function registerOmsWebhooks(
       }
 
       // Update OMS order fields (P1.2: never regress dispatched/refunded orders to cancelled)
+      stage = "order_header";
       const cancelledAtCandidate = shopifyOrder.cancelled_at
         ? new Date(shopifyOrder.cancelled_at)
         : now;
@@ -1085,6 +1104,7 @@ export function registerOmsWebhooks(
         })
         .where(eq(omsOrders.id, existing.id));
 
+      stage = "warehouse_header";
       const wmsOrders = await db.execute<{
         id: number;
         shipping_name: string | null;
@@ -1146,6 +1166,7 @@ export function registerOmsWebhooks(
         }
       }
 
+      stage = "warehouse_address";
       for (const wmsOrderRow of wmsOrderRows) {
         const didWmsAddressChange = wmsAddressChanged(wmsOrderRow, nextShipTo);
 
@@ -1159,6 +1180,7 @@ export function registerOmsWebhooks(
       }
 
       // Update line items if changed
+      stage = "line_observation";
       const newLineItems = (shopifyOrder.line_items || []) as any[];
       if (newLineItems.length > 0) {
         const normalizedLineItems = normalizeShopifyLineItems(
@@ -1417,6 +1439,7 @@ export function registerOmsWebhooks(
           }
         }
 
+        stage = "warehouse_reconciliation";
         const authorizedDemandResult: any = await db.execute(sql`
           SELECT 1
           FROM oms.oms_order_lines
@@ -1493,6 +1516,7 @@ export function registerOmsWebhooks(
       // Units Shopify sold that OMS still will not ship are never silent:
       // awaiting payment is recorded as a visible state, and a fully paid
       // order with unshippable units is an error for a human.
+      stage = "authority_gap";
       await recordChannelAuthorityGap(db, {
         omsOrderId: existing.id,
         externalOrderNumber: shopifyOrder.name ?? null,
@@ -1501,6 +1525,7 @@ export function registerOmsWebhooks(
       });
 
       // Log event
+      stage = "event";
       await db.insert(omsOrderEvents).values({
         orderId: existing.id,
         eventType: "updated",
@@ -1512,20 +1537,26 @@ export function registerOmsWebhooks(
       });
 
       logger.info("oms.webhooks", { message: `${LOG_PREFIX} ✅ Updated order ${shopifyOrder.name} (OMS id=${existing.id})` });
+      stage = "notification";
       pushToMissionControl(existing.id, "order.updated");
 
       // M18: Trigger real-time backfill bridge
       await db.execute(sql`NOTIFY shopify_order_ingested`);
+      stage = "inbox_success";
       await markInboxSucceeded(inbox.receipt);
       acknowledgeProcessed(req, res);
     } catch (err: any) {
-      logger.error("oms.webhooks", { message: `${LOG_PREFIX} orders/updated error for ${shopifyOrder.name}: ${err.message}` });
-      await markInboxFailed(inbox.receipt, err);
+      const diagnostic = shopifyUpdateFailure(stage, err);
+      logger.error("oms.webhooks", { topic: "orders/updated", inboxId: inbox.receipt.id, diagnostic });
+      const safeError = err instanceof CountryCodeValidationError
+        ? new CountryCodeValidationError(err.code) : new Error(diagnostic);
+      safeError.message = diagnostic;
+      await markInboxFailed(inbox.receipt, safeError);
       await handleProcessingFailure(req, res, {
         provider: "shopify",
         topic: "orders/updated",
         payload: shopifyOrder,
-        error: err,
+        error: safeError,
         sourceInboxId: inbox.receipt.id,
       });
     }

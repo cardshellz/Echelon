@@ -49,6 +49,7 @@ import {
   sourceChannelIdFromRetryPayload,
   sourceEventIdFromRetryPayload,
 } from "../../application/shopify-fulfillment-webhook-retry";
+import { SHOPIFY_UPDATE_FAILURE_HEADER, shopifyUpdateFailure, shopifyRetryHttpFailure } from "../../application/shopify-update-failure";
 import { spyLoggerJson } from "../../../../__tests__/helpers/logger-spy";
 
 // ─── DB mock helpers ─────────────────────────────────────────────────
@@ -583,5 +584,40 @@ describe("Shopify fulfillment retry event identity", () => {
     expect(receiptRecoveryOwnedStatus({ code: "RECEIPT_RETRY_NOT_DUE" }))
       .toBe("pending");
     expect(receiptRecoveryOwnedStatus({ code: "ECONNRESET" })).toBeNull();
+  });
+});
+
+describe("orders/updated retry diagnostic provenance", () => {
+  it("preserves the known route stage and SQLSTATE through HTTP and dead-letter persistence", async () => {
+    const error = new Error("customer and SQL parameters must not escape", {
+      cause: Object.assign(new Error("postgres private detail"), { code: "57014" }),
+    });
+    const diagnostic = shopifyUpdateFailure("warehouse_reconciliation", error);
+    expect(diagnostic).toBe("shopify_update:warehouse_reconciliation:db_timeout");
+    const response = new Response("body containing secret", {
+      status: 500, headers: { [SHOPIFY_UPDATE_FAILURE_HEADER]: diagnostic },
+    });
+    const failure = shopifyRetryHttpFailure("orders/updated", response);
+    expect(failure).toBe("Local API returned 500; shopify_update:warehouse_reconciliation:db_timeout");
+    const { db, updates } = makeDb();
+    const result = await recordRetryFailure(db, { id: 5, attempts: 4, topic: "orders/updated" }, failure);
+    expect(result.status).toBe("dead");
+    expect(updates[0].set.lastError).toBe(failure);
+  });
+
+  it("rejects arbitrary header values and never reads provider bodies", () => {
+    for (const value of ["shopify_update:bad:unknown", "shopify_update:ingest:secret",
+      "shopify_update:ingest:unknown:extra", "shopify_update::unknown"]) {
+      const response = new Response("sensitive body", {
+        status: 500, headers: { [SHOPIFY_UPDATE_FAILURE_HEADER]: value },
+      });
+      expect(shopifyRetryHttpFailure("orders/updated", response)).toBe("Local API returned 500");
+    }
+    const known = new Response("ignored", {
+      status: 500, headers: { [SHOPIFY_UPDATE_FAILURE_HEADER]: "shopify_update:ingest:unknown" },
+    });
+    expect(shopifyRetryHttpFailure("orders/paid", known)).toBe("Local API returned 500");
+    expect(shopifyUpdateFailure("line_observation", { code: "sensitive value" }))
+      .toBe("shopify_update:line_observation:unknown");
   });
 });
