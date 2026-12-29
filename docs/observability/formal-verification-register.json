@@ -828,9 +828,24 @@
               "kind": "unit",
               "file": "server/modules/oms/__tests__/unit/fulfillment-sweeper.scheduler.test.ts",
               "caseName": "hands off recent candidates even when the bounded historical scan fails, without claiming convergence"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/shipping/__tests__/integration/package-allocation-ledger.repository.integration.test.ts",
+              "caseName": "bounds mixed writeback health with production-scale unrelated retry and event history"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/shipping/__tests__/integration/package-allocation-ledger.repository.integration.test.ts",
+              "caseName": "excludes pending retry owners before the historical candidate cap without hiding dead retries"
+            },
+            {
+              "kind": "unit",
+              "file": "server/modules/oms/__tests__/unit/fulfillment-sweeper.scheduler.test.ts",
+              "caseName": "propagates an unexpected outer sweep failure instead of stamping completion"
             }
           ],
-          "remainingProof": "Verify the exact deployed scheduler and dashboard observe a bounded partial lane during natural timeout, with unrelated recovery still progressing."
+          "remainingProof": "Verify the exact deployed scheduler and dashboard under ordinary production load and during natural timeouts. Keep canonical-only physical package detection and durable historical cursor progression separate; no full production acceptance from bounded synthetic output or CI."
         }
       ]
     },

@@ -538,18 +538,28 @@ export async function runFulfillmentSweep(
     // neither a large legacy backlog nor a burst of new failures can starve the
     // other lane.
     const unavailable: string[] = [];
-    const recentCandidates = await findBoundedChannelWritebackCandidates(dbArg, {
-      minAgeMinutes: 60,
-      maxAgeDays: OUTBOUND_RECENT_WINDOW_DAYS,
-      limit: OUTBOUND_RECENT_SWEEP_LIMIT,
-      excludeRetryStates: false,
-    }).catch(() => { unavailable.push("recent"); return []; });
-    const historicalCandidates = await findBoundedChannelWritebackCandidates(dbArg, {
-      minAgeMinutes: 60,
-      maxAgeDays: null,
-      limit: OUTBOUND_SWEEP_LIMIT - recentCandidates.length,
-      excludeRetryStates: false,
-    }).catch(() => { unavailable.push("historical"); return []; });
+    const providers = ["shopify", "ebay"] as const;
+    const recentCandidates: Awaited<ReturnType<typeof findBoundedChannelWritebackCandidates>> = [];
+    const historicalCandidates: typeof recentCandidates = [];
+    for (const provider of providers) {
+      recentCandidates.push(...await findBoundedChannelWritebackCandidates(dbArg, {
+        minAgeMinutes: 60,
+        maxAgeDays: OUTBOUND_RECENT_WINDOW_DAYS,
+        limit: OUTBOUND_RECENT_SWEEP_LIMIT / providers.length,
+        excludePendingRetries: true,
+        provider,
+      }).catch(() => { unavailable.push("recent:" + provider); return []; }));
+    }
+    for (const provider of providers) {
+      historicalCandidates.push(...await findBoundedChannelWritebackCandidates(dbArg, {
+        minAgeMinutes: 60,
+        maxAgeDays: null,
+        minAgeDays: OUTBOUND_RECENT_WINDOW_DAYS,
+        limit: Math.floor((OUTBOUND_SWEEP_LIMIT - recentCandidates.length) / providers.length),
+        excludePendingRetries: true,
+        provider,
+      }).catch(() => { unavailable.push("historical:" + provider); return []; }));
+    }
     const candidates = Array.from(
       new Map(
         [...recentCandidates, ...historicalCandidates].map((candidate) => [
@@ -561,7 +571,7 @@ export async function runFulfillmentSweep(
 
     if (candidates.length === 0) {
       if (unavailable.length > 0) throw new WritebackCandidateScanUnavailable(unavailable);
-      logger.info("oms.fulfillment_sweeper_scheduler", { message: `${LOG_PREFIX} No missing channel writebacks in the sweep window.` });
+      logger.info("oms.fulfillment_sweeper_scheduler", { message: `${LOG_PREFIX} No actionable channel writebacks in the sweep window (pending retries remain owned by their retry worker).` });
       return;
     }
 
@@ -611,7 +621,7 @@ export async function runFulfillmentSweep(
   } catch (err: any) {
     logger.error("oms.fulfillment_sweeper_scheduler", { message: `${LOG_PREFIX} Critical error during sweep: ${err.message}` });
     // Do not record a complete historical scan when a bounded lane failed.
-    if (err instanceof WritebackCandidateScanUnavailable) throw err;
+    throw err;
   }
 }
 

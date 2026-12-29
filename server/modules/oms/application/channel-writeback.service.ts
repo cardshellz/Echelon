@@ -71,6 +71,10 @@ export interface ChannelWritebackCandidateOptions {
   maxAgeDays?: number | null;
   limit?: number;
   excludeRetryStates?: boolean;
+  /** Exclude already-owned pending retry work before the output cap. */
+  excludePendingRetries?: boolean;
+  /** Exclusive recent/historical boundary. */
+  minAgeDays?: number;
   provider?: "shopify" | "ebay";
 }
 
@@ -100,10 +104,13 @@ function shippedChannelShipmentsCte(
   windowDays: number | null,
   minAgeMinutes: number,
   provider?: "shopify" | "ebay",
+  minAgeDays?: number,
 ) {
   const windowPredicate = windowDays === null
     ? sql``
     : sql`AND os.shipped_at > NOW() - make_interval(days => ${windowDays})`;
+  const historicalPredicate = minAgeDays === undefined ? sql`` :
+    sql`AND os.shipped_at <= NOW() - make_interval(days => ${normalizedWindowDays(minAgeDays)})`;
   const minAge = sql`${minAgeMinutes} * INTERVAL '1 minute'`;
   const providerPredicate = provider
     ? sql`AND c.provider = ${provider}`
@@ -131,6 +138,7 @@ function shippedChannelShipmentsCte(
         AND os.shipped_at IS NOT NULL
         AND os.shipped_at < NOW() - ${minAge}
         ${windowPredicate}
+        ${historicalPredicate}
         ${providerPredicate}
         AND EXISTS (
           SELECT 1 FROM wms.outbound_shipment_items osi
@@ -245,45 +253,56 @@ function shippedChannelShipmentsCte(
             AND current_push_item.quantity_pushed = replacement_item.quantity_shipped
         )
     ),
+    -- Constant predicates match the deployed partial indexes. Avoid a dynamic
+    -- topic CASE inside correlated retry probes over the historical ledger.
+    retry_states AS MATERIALIZED (
+      SELECT q.payload->>'shipmentId' AS shipment_key,
+        CASE q.topic WHEN 'shopify_fulfillment_push' THEN 'shopify' ELSE 'ebay' END AS provider,
+        BOOL_OR(q.status = 'pending') AS pending_retry,
+        BOOL_OR(q.status = 'dead') AS dead_retry
+      FROM oms.webhook_retry_queue q
+      WHERE q.provider = 'internal'
+        AND q.topic IN ('shopify_fulfillment_push', 'delayed_tracking_push')
+        AND q.status IN ('pending', 'dead')
+        AND q.payload->>'shipmentId' IS NOT NULL
+      GROUP BY 1, 2
+    ),
+    scoped_events AS MATERIALIZED (
+      SELECT e.order_id, e.event_type, e.details
+      FROM (SELECT DISTINCT oms_order_id FROM scoped_shipments) target
+      JOIN oms.oms_order_events e ON e.order_id = target.oms_order_id
+      WHERE e.event_type IN ('tracking_pushed', 'shopify_fulfillment_pushed', 'shopify_fulfillment_reconciled')
+    ),
+    successful_orders AS (
+      SELECT DISTINCT order_id FROM scoped_events
+    ),
+    shopify_success AS MATERIALIZED (
+      SELECT DISTINCT order_id, details->>'wmsShipmentId' AS shipment_key,
+        details->>'packageSignature' AS package_signature
+      FROM scoped_events
+      WHERE event_type IN ('shopify_fulfillment_pushed', 'shopify_fulfillment_reconciled')
+        AND details->>'coverageVersion' = '2' AND details->>'writebackComplete' = 'true'
+    ),
+    ebay_success AS MATERIALIZED (
+      SELECT DISTINCT order_id, details->>'wmsShipmentId' AS shipment_key
+      FROM scoped_events WHERE event_type = 'tracking_pushed'
+    ),
     shipped_channel_shipments AS MATERIALIZED (
       SELECT s.*,
-        (
-          EXISTS (
-            SELECT 1 FROM oms.oms_order_events e
-            WHERE e.order_id = s.oms_order_id AND e.details->>'wmsShipmentId' = s.shipment_id::text
-              AND (
-                (s.provider = 'shopify' AND e.event_type IN ('shopify_fulfillment_pushed', 'shopify_fulfillment_reconciled')
-                  AND e.details->>'coverageVersion' = '2'
-                  AND e.details->>'writebackComplete' = 'true'
-                  AND e.details->>'packageSignature' = COALESCE(package_signature.signature, 'v2|')
-                  AND retired.shipment_id IS NULL)
-                OR (s.provider = 'ebay' AND e.event_type = 'tracking_pushed')
-              )
-          ) OR COALESCE(coverage.complete, false)
-        ) AND blocked.shipment_id IS NULL AS has_per_shipment_success,
-        EXISTS (
-          SELECT 1 FROM oms.oms_order_events e
-          WHERE e.order_id = s.oms_order_id AND e.event_type IN (
-            'tracking_pushed', 'shopify_fulfillment_pushed', 'shopify_fulfillment_reconciled'
-          )
-        ) AS has_order_level_success,
-        EXISTS (
-          SELECT 1 FROM oms.webhook_retry_queue q
-          WHERE q.provider = 'internal' AND q.status = 'pending'
-            AND q.topic = CASE WHEN s.provider = 'shopify' THEN 'shopify_fulfillment_push'
-              WHEN s.provider = 'ebay' THEN 'delayed_tracking_push' ELSE '' END
-            AND q.payload->>'shipmentId' = s.shipment_id::text
-        ) AS pending_retry,
-        EXISTS (
-          SELECT 1 FROM oms.webhook_retry_queue q
-          WHERE q.provider = 'internal' AND q.status = 'dead'
-            AND q.topic = CASE WHEN s.provider = 'shopify' THEN 'shopify_fulfillment_push'
-              WHEN s.provider = 'ebay' THEN 'delayed_tracking_push' ELSE '' END
-            AND q.payload->>'shipmentId' = s.shipment_id::text
-        ) AS dead_retry
+        ((shopify.order_id IS NOT NULL AND retired.shipment_id IS NULL) OR ebay.order_id IS NOT NULL
+          OR COALESCE(coverage.complete, false))
+          AND blocked.shipment_id IS NULL AS has_per_shipment_success,
+        success_order.order_id IS NOT NULL AS has_order_level_success,
+        COALESCE(retry.pending_retry, false) AS pending_retry,
+        COALESCE(retry.dead_retry, false) AS dead_retry
       FROM scoped_shipments s
-      LEFT JOIN package_signatures package_signature ON package_signature.shipment_id = s.shipment_id
+      LEFT JOIN package_signatures signature ON signature.shipment_id = s.shipment_id
       LEFT JOIN retired_shipments retired ON retired.shipment_id = s.shipment_id
+      LEFT JOIN shopify_success shopify ON shopify.order_id = s.oms_order_id AND shopify.shipment_key = s.shipment_id::text
+        AND shopify.package_signature = COALESCE(signature.signature, 'v2|') AND s.provider = 'shopify'
+      LEFT JOIN ebay_success ebay ON ebay.order_id = s.oms_order_id AND ebay.shipment_key = s.shipment_id::text AND s.provider = 'ebay'
+      LEFT JOIN successful_orders success_order ON success_order.order_id = s.oms_order_id
+      LEFT JOIN retry_states retry ON retry.shipment_key = s.shipment_id::text AND retry.provider = s.provider
       LEFT JOIN eligible_coverage coverage ON coverage.shipment_id = s.shipment_id
       LEFT JOIN blocked_replacements blocked ON blocked.shipment_id = s.shipment_id
     )
@@ -446,10 +465,10 @@ export async function findChannelWritebackCandidates(
     ? null
     : normalizedWindowDays(options.maxAgeDays);
   const limit = normalizedLimit(options.limit);
-  const cte = shippedChannelShipmentsCte(maxAgeDays, minAgeMinutes, options.provider);
+  const cte = shippedChannelShipmentsCte(maxAgeDays, minAgeMinutes, options.provider, options.minAgeDays);
   const retryStatePredicate = options.excludeRetryStates
     ? sql` AND pending_retry = false AND dead_retry = false`
-    : sql``;
+    : options.excludePendingRetries ? sql` AND pending_retry = false` : sql``;
 
   const result = await db.execute(sql`
     ${cte}
