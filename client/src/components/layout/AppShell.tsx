@@ -1,3 +1,5 @@
+import { useHoldPage } from "@/features/holds/hold-api";
+import { StatusPill as HoldStatus } from "@/components/ui/workspace";
 import React, { useState, useEffect, useMemo } from "react";
 import { Link, useLocation, useSearch } from "wouter";
 import { useQuery } from "@tanstack/react-query";
@@ -367,6 +369,7 @@ const SidebarContent = ({ collapsed, mobile, onClose, onExpand }: {
   const currentHref = search ? `${locationPath}?${search}` : locationPath;
   const { user, assignedRoles, logout, hasPermission, hasSystemRole } = useAuth();
   const hasAssignedAccess = !!user && assignedRoles.length > 0;
+  const holdSummary = useHoldPage(hasAssignedAccess && hasPermission("operations","view") && hasPermission("orders","view"));
   const [logoutError, setLogoutError] = useState<string | null>(null);
 
   // Reorder Engine flag (see REORDER_ENGINE_NAV_LABEL above). Same query key
@@ -506,7 +509,8 @@ const SidebarContent = ({ collapsed, mobile, onClose, onExpand }: {
                   key={entry.href}
                   href={entry.href}
                   aria-current={isActive ? "page" : undefined}
-                  aria-label={entry.label}
+                  aria-label={entry.href === "/oms/flow-monitor" && holdSummary.data?.overdue
+                    ? entry.label + " · " + holdSummary.data.overdue + " overdue holds" : entry.label}
                   className={cn(
                     "flex items-center gap-3 px-3 py-2.5 rounded-md transition-colors text-sm font-medium min-h-[44px]",
                     isActive
@@ -518,6 +522,8 @@ const SidebarContent = ({ collapsed, mobile, onClose, onExpand }: {
                 >
                   <Icon size={20} className={cn(collapsed && !mobile && "mx-auto")} />
                   {(!collapsed || mobile) && <span>{entry.label}</span>}
+                  {entry.href === "/oms/flow-monitor" && !!holdSummary.data?.overdue &&
+                    <HoldStatus tone="error">{holdSummary.data.overdue + (collapsed && !mobile ? "" : " overdue")}</HoldStatus>}
                 </Link>
               );
             }

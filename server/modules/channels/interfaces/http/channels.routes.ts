@@ -34,8 +34,6 @@ import { runShopifyWeightBackfill, createShopifyWeightBackfillDeps } from "../..
 import { rowToListingDto } from "../../domain/channel-listings.transform";
 import { toPublicChannelConnection } from "../../domain/channel-connection.transform";
 import { createOmsService } from "../../../oms/channel-order-intake.api";
-import { enqueueShipStationHoldSyncRetry } from "../../../oms/webhook-retry.api";
-import { reserveAndPushAfterHoldRelease } from "../../../orders/hold-release-push.api";
 import { WmsOrderInvariantError } from "../../../wms/order-intake-and-items.api";
 import { randomBytes } from "crypto";
 import { isInventoryManagedVariant } from "@shared/catalog/variant-inventory-eligibility";
@@ -612,7 +610,9 @@ export function registerChannelRoutes(app: Express) {
       if (priority !== undefined) updates.priority = priority;
       if (notes !== undefined) updates.notes = notes;
       if (status !== undefined) updates.status = status;
-      if (onHold !== undefined) updates.onHold = onHold ? 1 : 0;
+      if (onHold !== undefined || status === "on_hold" || (status !== undefined && order.warehouseStatus === "on_hold")) {
+        return res.status(409).json({ code: "HOLD_REVIEW_REQUIRED", error: "Use the warehouse hold review to change holds." });
+      }
 
       if (Object.keys(updates).length === 0) {
         return res.status(400).json({ error: "No valid updates provided" });
@@ -627,21 +627,6 @@ export function registerChannelRoutes(app: Express) {
         await storage.setOrderPriority(id, updates.priority);
         delete updates.priority;
       }
-      if (updates.onHold !== undefined) {
-        if (updates.onHold) {
-          await storage.holdOrder(id);
-          await enqueueShipStationHoldSyncRetry(db, id, "hold", "OrderEditHold");
-        } else {
-          await storage.releaseHoldOrder(id);
-          await enqueueShipStationHoldSyncRetry(db, id, "release", "OrderEditRelease");
-          // An order held before its shipment ever reached the engine has
-          // nothing for the hold-release sync to release — re-reserve and push
-          // its never-pushed shipments so the release makes it shippable.
-          await reserveAndPushAfterHoldRelease(db, app.locals.services, id, "OrderEditRelease");
-        }
-        delete updates.onHold;
-      }
-
       // Use generic update for remaining fields (notes, etc.)
       if (Object.keys(updates).length > 0) {
         await storage.updateOrderFields(id, updates);

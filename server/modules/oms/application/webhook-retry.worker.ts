@@ -1057,10 +1057,11 @@ async function loadOpenShipmentEngineRefs(
   dbArg: any,
   eng: any,
   wmsOrderId: number,
+  releasing = false,
 ): Promise<Array<{ engine: string; engineOrderRef: string; engineShipmentRef?: string }>> {
   const { engineRefFromRow } = await import("../../shipping/engine-and-reconcile.api");
   const shipments = await dbArg.execute(sql`
-    SELECT id, held, shipping_engine, engine_order_ref, engine_shipment_ref,
+    SELECT id, held, requires_review, shipping_engine, engine_order_ref, engine_shipment_ref,
            shipstation_order_id, shipstation_order_key
     FROM wms.outbound_shipments
     WHERE order_id = ${wmsOrderId}
@@ -1069,6 +1070,8 @@ async function loadOpenShipmentEngineRefs(
   `);
   const refs: Array<{ engine: string; engineOrderRef: string; engineShipmentRef?: string }> = [];
   for (const row of shipments.rows ?? []) {
+    // A warehouse release cannot lift a shipment quarantine, even with a saved provider ID.
+    if (releasing && (row.held === true || row.requires_review === true)) continue;
     const saved = engineRefFromRow(row as any);
     if (saved) {
       refs.push(saved);
@@ -1793,7 +1796,7 @@ export async function dispatchShipStationHoldSyncRetry(
   try {
     let touched = 0;
     if (eng) {
-      for (const ref of await loadOpenShipmentEngineRefs(dbArg, eng, wmsOrderId)) {
+      for (const ref of await loadOpenShipmentEngineRefs(dbArg, eng, wmsOrderId, mode === "release")) {
         if (mode === "hold") { await eng.hold(ref); } else { await eng.releaseHold(ref); }
         touched++;
       }

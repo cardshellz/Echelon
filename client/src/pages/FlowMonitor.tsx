@@ -1,3 +1,5 @@
+import { HoldQueue } from "@/features/holds/HoldQueue";
+import { useHoldPage } from "@/features/holds/hold-api";
 import {
   keepPreviousData,
   useInfiniteQuery,
@@ -1637,6 +1639,10 @@ export default function FlowMonitor() {
   const [selectedGroupKey, setSelectedGroupKey] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [compactDetailOpen, setCompactDetailOpen] = useState(false);
+  const [holdView, setHoldView] = useState(false);
+  const canSeeHolds = hasPermission("operations", "view") && hasPermission("orders", "view");
+  const holdsVisible = canSeeHolds && holdView;
+  const holds = useHoldPage(canSeeHolds);
   const [showSystemHealth, setShowSystemHealth] = useState(false);
   const [showTechnicalAudit, setShowTechnicalAudit] = useState(false);
   const canOpenTechnicalAudit = hasPermission("operations", "view") && hasPermission("operations", "view_technical");
@@ -1923,30 +1929,34 @@ export default function FlowMonitor() {
               {groupSummary?.generatedAt ? ` · updated ${new Date(groupSummary.generatedAt).toLocaleTimeString()}` : ""}
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Button
-              variant={showSystemHealth || auditVisible ? "outline" : "default"}
+              variant={holdsVisible || showSystemHealth || auditVisible ? "outline" : "default"}
               size="sm"
-              onClick={() => { setShowSystemHealth(false); setShowTechnicalAudit(false); }}
+              onClick={() => { setHoldView(false); setShowSystemHealth(false); setShowTechnicalAudit(false); }}
             >
               <RadioTower className="mr-2 h-4 w-4" /> Order Flow & Issues
             </Button>
             <Button
               variant={showSystemHealth && !auditVisible ? "default" : "outline"}
               size="sm"
-              onClick={() => { setShowSystemHealth(true); setShowTechnicalAudit(false); }}
+              onClick={() => { setHoldView(false); setShowSystemHealth(true); setShowTechnicalAudit(false); }}
             >
               <ServerCog className="mr-2 h-4 w-4" /> System Health
             </Button>
-            {canOpenTechnicalAudit && <Button size="sm" variant={auditVisible ? "default" : "outline"} onClick={() => setShowTechnicalAudit(true)}>Technical Audit</Button>}
-            {!auditVisible && <Button variant="outline" size="icon" onClick={refresh} disabled={groupQuery.isFetching} title="Refresh Control Tower">
+            {canSeeHolds && <Button size="sm" variant={holdsVisible ? "default":"outline"}
+              onClick={()=>{setShowSystemHealth(false);setShowTechnicalAudit(false);setHoldView(true);}}>
+              Holds &amp; exceptions{holds.data ? " · "+holds.data.overdue+" overdue" : holds.isError ? " · unavailable" : ""}
+            </Button>}
+            {canOpenTechnicalAudit && <Button size="sm" variant={auditVisible ? "default" : "outline"} onClick={() => {setHoldView(false); setShowTechnicalAudit(true);}}>Technical Audit</Button>}
+            {!holdsVisible && !auditVisible && <Button variant="outline" size="icon" onClick={refresh} disabled={groupQuery.isFetching} title="Refresh Control Tower">
               <RefreshCw className={cn("h-4 w-4", groupQuery.isFetching && "animate-spin")} />
             </Button>}
           </div>
         </div>
       </header>
 
-      {auditVisible ? <TechnicalAuditPanel /> : showSystemHealth ? (
+      {holdsVisible ? <HoldQueue /> : auditVisible ? <TechnicalAuditPanel /> : showSystemHealth ? (
         <SystemHealthView
           data={sourcesQuery.data}
           flow={flowQuery.data}

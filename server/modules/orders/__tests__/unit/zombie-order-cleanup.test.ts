@@ -63,7 +63,7 @@ describe("Zombie order prevention", () => {
   describe("updateOrderProgress handles edge cases", () => {
     const progressSection = STORAGE_SRC.slice(
       STORAGE_SRC.indexOf("async updateOrderProgress("),
-      STORAGE_SRC.indexOf("async holdOrder("),
+      STORAGE_SRC.indexOf("async setOrderPriority("),
     );
 
     const project = (lines: WmsPickingProgressLine[]) => deriveWmsPickingProgress({
