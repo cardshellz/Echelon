@@ -137,7 +137,7 @@ export async function holdLineItemWithSplit(
       INSERT INTO wms.outbound_shipments
         (order_id, channel_id, status, source, held, held_at, on_hold_reason)
       VALUES
-        (${args.wmsOrderId}, ${main.channel_id ?? null}, 'planned', ${HELD_SHIPMENT_SOURCE}, true, ${args.now}, ${reason})
+        (${args.wmsOrderId}, ${main.channel_id ?? null}, 'planned', ${HELD_SHIPMENT_SOURCE}, true, ${args.now.toISOString()}, ${reason})
       RETURNING id
     `);
     const heldShipmentId = Number(inserted?.rows?.[0]?.id);
@@ -167,9 +167,9 @@ export async function holdLineItemWithSplit(
         await tx.execute(sql`
           UPDATE wms.outbound_shipments
           SET status = 'cancelled',
-              cancelled_at = ${args.now},
+              cancelled_at = ${args.now.toISOString()},
               voided_reason = 'emptied_by_line_item_hold',
-              updated_at = ${args.now}
+              updated_at = ${args.now.toISOString()}
           WHERE id = ${mainShipmentId} AND status = 'planned'
         `);
         providerSyncStatus = "not_needed";
@@ -179,11 +179,11 @@ export async function holdLineItemWithSplit(
         await tx.execute(sql`
           UPDATE wms.outbound_shipments
           SET held = true,
-              held_at = ${args.now},
+              held_at = ${args.now.toISOString()},
               on_hold_reason = 'emptied_by_line_item_hold',
               requires_review = true,
               review_reason = 'line_item_held_after_label',
-              updated_at = ${args.now}
+              updated_at = ${args.now.toISOString()}
           WHERE id = ${mainShipmentId}
         `);
         providerSyncStatus = "review_required_labeled";
@@ -193,9 +193,9 @@ export async function holdLineItemWithSplit(
         await tx.execute(sql`
           UPDATE wms.outbound_shipments
           SET held = true,
-              held_at = ${args.now},
+              held_at = ${args.now.toISOString()},
               on_hold_reason = 'emptied_by_line_item_hold',
-              updated_at = ${args.now}
+              updated_at = ${args.now.toISOString()}
           WHERE id = ${mainShipmentId}
         `);
         providerSyncStatus = "queued_cancel";
@@ -257,7 +257,7 @@ export interface LineHoldReleaseResult {
  */
 export async function releaseLineHoldInTransaction(
   tx: any,
-  args: { wmsOrderId: number; orderItemId: number; now: Date },
+  args: { wmsOrderId: number; orderItemId: number; now: Date; manualOnly?: boolean },
 ): Promise<LineHoldReleaseResult> {
   const itemRows: any = await tx.execute(sql`
     SELECT quantity, COALESCE(fulfilled_quantity, 0) AS fulfilled_quantity
@@ -278,6 +278,7 @@ export async function releaseLineHoldInTransaction(
     WHERE osi.order_item_id = ${args.orderItemId}
       AND os.order_id = ${args.wmsOrderId}
       AND os.held = true
+      ${args.manualOnly ? sql`AND os.status = 'planned' AND os.source = 'line_item_hold' AND NOT os.requires_review` : sql``}
     ORDER BY os.id DESC
     LIMIT 1
     FOR UPDATE OF os
@@ -292,7 +293,7 @@ export async function releaseLineHoldInTransaction(
   if (action === "push") {
     await tx.execute(sql`
       UPDATE wms.outbound_shipments
-      SET held = false, held_at = NULL, on_hold_reason = NULL, updated_at = ${args.now}
+      SET held = false, held_at = NULL, on_hold_reason = NULL, updated_at = ${args.now.toISOString()}
       WHERE id = ${heldShipmentId}
     `);
     return { heldShipmentId, action, retiredShipmentId: null };
@@ -301,8 +302,8 @@ export async function releaseLineHoldInTransaction(
     // Stays held as a second guard; cancelled is terminal and never pushable.
     const cancelled: any = await tx.execute(sql`
       UPDATE wms.outbound_shipments
-      SET status = 'cancelled', cancelled_at = ${args.now},
-          voided_reason = 'line_shipped_while_held', updated_at = ${args.now}
+      SET status = 'cancelled', cancelled_at = ${args.now.toISOString()},
+          voided_reason = 'line_shipped_while_held', updated_at = ${args.now.toISOString()}
       WHERE id = ${heldShipmentId} AND status = 'planned'
       RETURNING id
     `);
@@ -312,7 +313,7 @@ export async function releaseLineHoldInTransaction(
   // keep it held (never pushed) and ask a person to split the remainder.
   await tx.execute(sql`
     UPDATE wms.outbound_shipments
-    SET requires_review = true, review_reason = 'held_line_partially_shipped', updated_at = ${args.now}
+    SET requires_review = true, review_reason = 'held_line_partially_shipped', updated_at = ${args.now.toISOString()}
     WHERE id = ${heldShipmentId}
   `);
   return { heldShipmentId: null, action: "review_partially_shipped", retiredShipmentId: heldShipmentId };

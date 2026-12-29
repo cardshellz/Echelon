@@ -1,3 +1,5 @@
+import { HoldDialog } from "@/features/holds/HoldDialog";
+import type { HoldTarget } from "@/features/holds/hold-api";
 import React, { useState, useRef, useMemo, useEffect } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { foundOnShelfObservationSchema, type FoundOnShelfObservation } from "@shared/types/picking-command";
@@ -247,6 +249,7 @@ function PickingWorkspace() {
     return selectedReplenSourceByItem[item.id] ?? prediction.sourceLocationId ?? prediction.availableSources?.[0]?.locationId ?? undefined;
   };
   const [foundOnShelfPrompt, setFoundOnShelfPrompt] = useState<FoundOnShelfPromptState | null>(null);
+  const [holdTarget, setHoldTarget] = useState<HoldTarget | null>(null);
   const [allocationDialogOpen, setAllocationDialogOpen] = useState(false);
   const [allocationTargetIndex, setAllocationTargetIndex] = useState<number | null>(null);
   const [allocationBinCode, setAllocationBinCode] = useState("");
@@ -267,8 +270,6 @@ function PickingWorkspace() {
     toggleFifoMutation,
     resolveExceptionMutation,
     releaseMutation,
-    holdMutation,
-    releaseHoldMutation,
     priorityMutation,
     reportReplenSourceEmptyMutation,
     binCountMutation,
@@ -343,7 +344,7 @@ function PickingWorkspace() {
       if (!order.items.some(item => item.id === updatedItem.id)) return order;
 
       const items = order.items.map(applyToPickItem).filter(item => item.qty > 0 || item.status === "short");
-      const allDone = items.length > 0 && items.every(item => item.status === "completed" || item.status === "short");
+      const allDone = items.length > 0 && items.every(item => item.onHold || item.status === "completed" || item.status === "short");
       return {
         ...order,
         items,
@@ -355,7 +356,7 @@ function PickingWorkspace() {
       if (!batch.items.some(item => item.id === updatedItem.id)) return batch;
 
       const items = batch.items.map(applyToPickItem).filter(item => item.qty > 0 || item.status === "short");
-      const allDone = items.length > 0 && items.every(item => item.status === "completed" || item.status === "short");
+      const allDone = items.length > 0 && items.every(item => item.onHold || item.status === "completed" || item.status === "short");
       return {
         ...batch,
         items,
@@ -690,70 +691,6 @@ function PickingWorkspace() {
     );
   }
 
-  // Hold a single line so the rest of the order can ship now. The server
-  // splits the held line onto its own shipment, re-pushes the main shipment
-  // without it, and the pick queue stops showing the order for this line.
-  const holdLineItemMutation = useMutation({
-    mutationFn: async ({ wmsOrderId, itemId }: { wmsOrderId: number; itemId: number }) => {
-      const res = await fetch(`/api/orders/${wmsOrderId}/items/${itemId}/hold`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({}),
-      });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.error || "Failed to hold line");
-      }
-      return res.json();
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["picking-queue"] });
-      playSound("success");
-      toast({
-        title: "Line held",
-        description: "It ships separately once released. The rest of the order can go now.",
-      });
-    },
-    onError: (error: Error) => {
-      toast({
-        title: "Couldn't hold line",
-        description: error.message || "Failed to hold line. Try again.",
-        variant: "destructive",
-      });
-      playSound("error");
-    },
-  });
-
-  // Release a held line. A line that already shipped is closed out server-side
-  // instead of being re-sent to ShipStation.
-  const releaseLineHoldMutation = useMutation({
-    mutationFn: async ({ wmsOrderId, itemId }: { wmsOrderId: number; itemId: number }) => {
-      const res = await fetch(`/api/orders/${wmsOrderId}/items/${itemId}/release-hold`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({}),
-      });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.error || "Failed to remove hold");
-      }
-      return res.json();
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["picking-queue"] });
-      playSound("success");
-      toast({ title: "Hold removed", description: "The hold is off this line." });
-    },
-    onError: (error: Error) => {
-      toast({
-        title: "Couldn't remove hold",
-        description: error.message || "Failed to remove hold. Try again.",
-        variant: "destructive",
-      });
-      playSound("error");
-    },
-  });
-
   const resolveAllocationMutation = useMutation({
     mutationFn: ({ itemId, locationCode }: { itemId: number; locationCode: string }) =>
       resolveAllocationBin(itemId, locationCode),
@@ -799,8 +736,8 @@ function PickingWorkspace() {
   const activeOrder = singleQueue.find((o) => o.id === activeOrderId);
   const activeWork = pickingMode === "batch" ? activeBatch : activeOrder;
   const currentItem = activeWork?.items[currentItemIndex];
-  const completedItems = activeWork?.items.filter((i) => i.status === "completed" || i.status === "short").length || 0;
-  const totalItems = activeWork?.items.length || 0;
+  const completedItems = activeWork?.items.filter((i) => !i.onHold && (i.status === "completed" || i.status === "short")).length || 0;
+  const totalItems = activeWork?.items.filter(i => !i.onHold).length || 0;
   const progressPercent = totalItems > 0 ? (completedItems / totalItems) * 100 : 0;
 
   const activePickItemIds = useMemo(
@@ -835,7 +772,7 @@ function PickingWorkspace() {
     shortPickOpen,
     multiQtyOpen,
     binCountOpen,
-    allocationDialogOpen,
+    allocationDialogOpen: allocationDialogOpen || !!holdTarget,
     editQtyOpen,
     replenGuidanceOpen,
     soundSettingsOpen,
@@ -894,7 +831,7 @@ function PickingWorkspace() {
   };
 
   const confirmPick = (qty: number, method: "scan" | "manual" = "scan") => {
-    if (!activeWork || !currentItem) return;
+    if (!activeWork || !currentItem || currentItem.onHold) return;
     if (scanPickInFlightRef.current.has(currentItem.id)) return;
     scanPickInFlightRef.current.add(currentItem.id);
 
@@ -926,7 +863,7 @@ function PickingWorkspace() {
             };
           });
 
-          const allDone = newItems.every((it) => it.status === "completed" || it.status === "short");
+          const allDone = newItems.every((it) => it.onHold || it.status === "completed" || it.status === "short");
           if (allDone) orderCompleted = true;
 
           return { ...batch, items: newItems };
@@ -946,7 +883,7 @@ function PickingWorkspace() {
             };
           });
 
-          const allDone = newItems.every((it) => it.status === "completed" || it.status === "short");
+          const allDone = newItems.every((it) => it.onHold || it.status === "completed" || it.status === "short");
           if (allDone) orderCompleted = true;
 
           return { ...order, items: newItems, status: allDone ? ("completed" as const) : order.status };
@@ -1016,8 +953,8 @@ function PickingWorkspace() {
   };
 
   const openHoldLine = (item: PickItem | null | undefined) => {
-    if (!item || item.picked > 0 || holdLineItemMutation.isPending) return;
-    holdLineItemMutation.mutate({ wmsOrderId: item.wmsOrderId, itemId: item.id });
+    if (!item || (!item.onHold && item.picked > 0)) return;
+    setHoldTarget({orderId:item.wmsOrderId,itemId:item.id,review:item.onHold});
   };
 
   const handleShortPick = () => {
@@ -1027,7 +964,7 @@ function PickingWorkspace() {
     const itemIndex = isListView ? shortPickListIndex : currentItemIndex;
     const targetItem = isListView ? activeWork.items[shortPickListIndex] : currentItem;
 
-    if (!targetItem) return;
+    if (!targetItem || targetItem.onHold) return;
 
     const shortQty = parseInt(shortPickQty) || 0;
 
@@ -1051,7 +988,7 @@ function PickingWorkspace() {
             return { ...item, picked: shortQty, status: "short" as const };
           });
 
-          const allDone = newItems.every((it) => it.status === "completed" || it.status === "short");
+          const allDone = newItems.every((it) => it.onHold || it.status === "completed" || it.status === "short");
           if (allDone) orderCompleted = true;
 
           return { ...batch, items: newItems };
@@ -1067,7 +1004,7 @@ function PickingWorkspace() {
             return { ...item, picked: shortQty, status: "short" as const };
           });
 
-          const allDone = newItems.every((it) => it.status === "completed" || it.status === "short");
+          const allDone = newItems.every((it) => it.onHold || it.status === "completed" || it.status === "short");
           if (allDone) orderCompleted = true;
 
           return { ...order, items: newItems, status: allDone ? ("completed" as const) : order.status };
@@ -1099,7 +1036,7 @@ function PickingWorkspace() {
     
     const item = activeWork.items[idx];
     if (!item) return false;
-    if (item.status === "completed" || item.status === "short" || item.picked >= item.qty) {
+    if (item.onHold || item.status === "completed" || item.status === "short" || item.picked >= item.qty) {
       rejectScan(500);
       return false;
     }
@@ -1135,7 +1072,7 @@ function PickingWorkspace() {
     }
     
     const checkAndHandleCompletion = (items: typeof activeWork.items) => {
-      const allDone = items.every(it => it.status === "completed" || it.status === "short");
+      const allDone = items.every(it => it.onHold || it.status === "completed" || it.status === "short");
       if (allDone) {
         orderCompletedPendingRef.current = true;
       }
@@ -1190,7 +1127,7 @@ function PickingWorkspace() {
     if (!activeWork) return;
     
     const item = activeWork.items[idx];
-    if (!item) return;
+    if (!item || item.onHold) return;
     
     console.log("[PICK] Picking full qty:", item.sku, "idx:", idx, "qty:", qty);
     
@@ -1217,7 +1154,7 @@ function PickingWorkspace() {
           return { ...it, picked: qty, status: "completed" as const };
         });
         
-        const allDone = newItems.every(it => it.status === "completed" || it.status === "short");
+        const allDone = newItems.every(it => it.onHold || it.status === "completed" || it.status === "short");
         if (allDone) orderCompleted = true;
         return { ...batch, items: newItems, status: allDone ? "completed" as const : batch.status };
       }));
@@ -1234,7 +1171,7 @@ function PickingWorkspace() {
             return { ...it, picked: qty, status: "completed" as const };
           });
           
-          const allDone = newItems.every(it => it.status === "completed" || it.status === "short");
+          const allDone = newItems.every(it => it.onHold || it.status === "completed" || it.status === "short");
           if (allDone) orderCompleted = true;
           return { ...order, items: newItems, status: allDone ? "completed" as const : order.status };
         });
@@ -1249,7 +1186,7 @@ function PickingWorkspace() {
   const handleListItemPick = (idx: number) => {
     if (!activeWork) return;
     const item = activeWork.items[idx];
-    if (!item || item.status === "completed" || item.status === "short") return;
+    if (!item || item.onHold || item.status === "completed" || item.status === "short") return;
 
     playSound("success");
     triggerHaptic("medium");
@@ -1279,7 +1216,7 @@ function PickingWorkspace() {
   const handleListItemShort = (idx: number) => {
     if (!activeWork) return;
     const item = activeWork.items[idx];
-    if (!item || item.status === "completed" || item.status === "short") return;
+    if (!item || item.onHold || item.status === "completed" || item.status === "short") return;
 
     checkReplenGuidance(item, idx);
   };
@@ -1289,7 +1226,7 @@ function PickingWorkspace() {
     if (!activeWork) return;
     
     const item = activeWork.items[idx];
-    if (!item || item.status === "completed" || item.status === "short") return;
+    if (!item || item.onHold || item.status === "completed" || item.status === "short") return;
     
     const newPicked = item.picked + 1;
     const isItemComplete = newPicked >= item.qty;
@@ -1318,7 +1255,7 @@ function PickingWorkspace() {
           if (i !== idx) return it;
           return { ...it, picked: newPicked, status: isItemComplete ? "completed" as const : "in_progress" as const };
         });
-        const allDone = newItems.every(it => it.status === "completed" || it.status === "short");
+        const allDone = newItems.every(it => it.onHold || it.status === "completed" || it.status === "short");
         if (allDone) orderCompleted = true;
         return { ...batch, items: newItems, status: allDone ? "completed" as const : batch.status };
       }));
@@ -1332,7 +1269,7 @@ function PickingWorkspace() {
             if (i !== idx) return it;
             return { ...it, picked: newPicked, status: isItemComplete ? "completed" as const : "in_progress" as const };
           });
-          const allDone = newItems.every(it => it.status === "completed" || it.status === "short");
+          const allDone = newItems.every(it => it.onHold || it.status === "completed" || it.status === "short");
           if (allDone) orderCompleted = true;
           return { ...order, items: newItems, status: allDone ? "completed" as const : order.status };
         });
@@ -1414,7 +1351,7 @@ function PickingWorkspace() {
             if (i !== editQtyIdx) return it;
             return { ...it, picked: newPicked, status: newStatus };
           });
-          const allDone = newItems.every((it) => it.status === "completed" || it.status === "short");
+          const allDone = newItems.every((it) => it.onHold || it.status === "completed" || it.status === "short");
           if (allDone) orderCompleted = true;
           return { ...batch, items: newItems, status: allDone ? ("completed" as const) : batch.status };
         }),
@@ -1429,7 +1366,7 @@ function PickingWorkspace() {
             if (i !== editQtyIdx) return it;
             return { ...it, picked: newPicked, status: newStatus };
           });
-          const allDone = newItems.every((it) => it.status === "completed" || it.status === "short");
+          const allDone = newItems.every((it) => it.onHold || it.status === "completed" || it.status === "short");
           if (allDone) orderCompleted = true;
           return { ...order, items: newItems, status: allDone ? ("completed" as const) : order.status };
         });
@@ -1452,7 +1389,7 @@ function PickingWorkspace() {
     shortPickOpen,
     multiQtyOpen,
     binCountOpen,
-    allocationDialogOpen,
+    allocationDialogOpen: allocationDialogOpen || !!holdTarget,
     editQtyOpen,
     replenGuidanceOpen,
     soundSettingsOpen,
@@ -1472,10 +1409,21 @@ function PickingWorkspace() {
     maintainFocus,
   });
 
+  const holdDialog = holdTarget && <HoldDialog target={holdTarget} close={()=>setHoldTarget(null)}
+    onSaved={result=>{
+      if (view === "picking" && result.action === "place") {
+        setActiveOrderId(null);
+        setCurrentItemIndex(0);
+        setView("queue");
+      }
+    }}/>;
+
   // ===== RENDER =====
 
   if (view === "queue") {
     return (
+      <>
+      {holdDialog}
       <PickingQueueView
         user={user}
         hasPermission={hasPermission}
@@ -1517,27 +1465,30 @@ function PickingWorkspace() {
         flashingOrderId={flashingOrderId}
         setFlashingOrderId={setFlashingOrderId}
         priorityMutation={priorityMutation}
-        holdMutation={holdMutation}
-        releaseHoldMutation={releaseHoldMutation}
-        releaseLineHoldMutation={releaseLineHoldMutation}
+        openHold={setHoldTarget}
         releaseMutation={releaseMutation}
-        getSubOrderIds={getSubOrderIds}
         canReleaseOrder={canReleaseOrder}
         handleReleaseOrder={handleReleaseOrder}
         selectedCompletedOrder={selectedCompletedOrder}
         setSelectedCompletedOrder={setSelectedCompletedOrder}
         toast={toast}
       />
+      </>
     );
   }
 
   if (view === "exceptions" && canResolveExceptions) {
     return (
-      <PickingExceptionsView
-        exceptionOrders={exceptionOrders}
-        setView={setView}
-        resolveExceptionMutation={resolveExceptionMutation}
-      />
+      <>
+        {holdDialog}
+        <PickingExceptionsView
+          canManageHolds={canManageHolds}
+          openHold={setHoldTarget}
+          exceptionOrders={exceptionOrders}
+          setView={setView}
+          resolveExceptionMutation={resolveExceptionMutation}
+        />
+      </>
     );
   }
 
@@ -1623,8 +1574,6 @@ function PickingWorkspace() {
       checkReplenGuidance={checkReplenGuidance}
       replenGuidanceLoading={replenGuidanceLoading}
       canManageHolds={canManageHolds}
-      releaseLineHoldMutation={releaseLineHoldMutation}
-      holdLineItemMutation={holdLineItemMutation}
       openHoldLine={openHoldLine}
       handleScanKeyDown={handleScanKeyDown}
       debugLog={debugLog}
@@ -1652,6 +1601,7 @@ function PickingWorkspace() {
         setView("queue");
       }}
     >
+      {holdDialog}
       <PickingDialogs
         multiQtyOpen={multiQtyOpen}
         setMultiQtyOpen={(open) => {

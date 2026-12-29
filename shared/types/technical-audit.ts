@@ -70,6 +70,15 @@ export interface TechnicalAttemptGroup {
   disconnected: number;
   totalDurationMs: number;
   maxDurationMs: number;
+  /** Terminal observations in this process, not business acceptance or a persisted scheduler completion. */
+  latestOutcome?: TechnicalAttempt["outcome"];
+  latestObservedAt?: string;
+  lastCompletedObservedAt?: string;
+  lastNonSuccessObservedAt?: string;
+}
+export interface TechnicalJobWorkerObservation {
+  source: "named_worker" | "advisory_lock_wrapper";
+  group: TechnicalAttemptGroup;
 }
 export interface TechnicalAuditRuntime {
   scope: "current_web_process_only";
@@ -84,7 +93,11 @@ export interface TechnicalAuditRuntime {
   logBackpressureSkips: number;
   registeredJobs: { name: string; cadenceMs: number; disabled: boolean; inFlight: boolean;
     lastOutcome: string; lastStartedAt: string | null; lastCompletedAt: string | null;
-    runCount: number; errorCount: number; skippedLockHeldCount: number }[];
+    runCount: number; errorCount: number; skippedLockHeldCount: number;
+    /** Registry counters and wrapper counters are distinct and must never be summed. */
+    lockHeldInProcess?: boolean;
+    workerObservations?: TechnicalJobWorkerObservation[];
+    durableLastSuccess?: { status: "not_queried" } }[];
 }
 
 export type RevisionComparison = "matched" | "abbreviated_match" | "mismatch" | "unknown";

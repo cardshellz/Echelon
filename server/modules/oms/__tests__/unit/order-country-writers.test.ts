@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Express, Request, Response } from "express";
+import { SHOPIFY_UPDATE_FAILURE_HEADER, shopifyRetryHttpFailure } from "../../application/shopify-update-failure";
 import type { OrderData } from "../../application/oms.service";
 
 const harness = vi.hoisted(() => ({
@@ -160,7 +161,7 @@ describe("Shopify country mapping and partial address updates", () => {
           line_items: [],
         },
       };
-      const response = { headersSent: false, status: vi.fn(), send: vi.fn() };
+      const response = { headersSent: false, status: vi.fn(), send: vi.fn(), setHeader: vi.fn() };
       response.status.mockReturnValue(response);
       await routes.get(`/api/oms/webhooks/${topic}`)!(
         request as unknown as Request,
@@ -176,6 +177,12 @@ describe("Shopify country mapping and partial address updates", () => {
         expect.objectContaining({ code: "ORDER_COUNTRY_INVALID" }),
       );
       expect(response.status).toHaveBeenCalledWith(500);
+      if (topic === "orders/updated") {
+        expect(response.setHeader).toHaveBeenCalledWith(SHOPIFY_UPDATE_FAILURE_HEADER, "shopify_update:ingest:country_validation");
+        expect(shopifyRetryHttpFailure(topic, new Response("ignored", {
+          status: 500, headers: { [SHOPIFY_UPDATE_FAILURE_HEADER]: response.setHeader.mock.calls[0][1] },
+        }))).toBe("Local API returned 500; shopify_update:ingest:country_validation");
+      }
       expect(JSON.stringify(response.send.mock.calls)).not.toContain(
         "private-invalid-country",
       );
