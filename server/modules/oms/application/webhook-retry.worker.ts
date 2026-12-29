@@ -28,6 +28,7 @@ import {
 } from "./channel-fulfillment-authority.handoff";
 import type { ChannelFulfillmentAuthorityService } from "./channel-fulfillment-authority.service";
 import { logger } from "../../../platform/observability/logger";
+import { shopifyRetryHttpFailure } from "./shopify-update-failure";
 
 const MAX_ATTEMPTS = 5;
 const SHOPIFY_PUSH_CLIENT_NOT_SET = "shopify_push_client_not_set";
@@ -2790,7 +2791,7 @@ async function processPendingWebhooksBatch(
           await markRowSuccess(defaultDb, item as any);
           logger.info("oms.webhook_retry_worker", { message: `${LOG_PREFIX} Item ${item.id} (${item.topic}) succeeded` });
         } else {
-          throw new Error(`Local API returned ${res.status}`);
+          throw new Error(shopifyRetryHttpFailure(item.topic, res));
         }
       } catch (itemErr: any) {
         const { status, attempts, nextRetryAt, applied } = await recordRetryFailure(
