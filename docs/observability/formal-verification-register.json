@@ -843,9 +843,24 @@
               "kind": "unit",
               "file": "server/modules/oms/__tests__/unit/fulfillment-sweeper.scheduler.test.ts",
               "caseName": "propagates an unexpected outer sweep failure instead of stamping completion"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/shipping/__tests__/integration/package-allocation-ledger.repository.integration.test.ts",
+              "caseName": "observes twelve dispatched canonical packages behind a queued legacy parent without legacy replay"
+            },
+            {
+              "kind": "unit",
+              "file": "server/modules/oms/__tests__/unit/ops-health.service.test.ts",
+              "caseName": "distinguishes canonical package evidence and leaves an unavailable lane unknown"
+            },
+            {
+              "kind": "unit",
+              "file": "server/modules/oms/__tests__/unit/oms-ops-alert.service.test.ts",
+              "caseName": "does not clear a prior canonical package alert during an unavailable observation"
             }
           ],
-          "remainingProof": "Verify the exact deployed scheduler and dashboard under ordinary production load and during natural timeouts. Keep canonical-only physical package detection and durable historical cursor progression separate; no full production acceptance from bounded synthetic output or CI."
+          "remainingProof": "Verify exact deployed scheduler and dashboard under ordinary production load and natural timeouts, including directly identified canonical-only package/order/provider scope results on existing dispatched parcels. Unresolved physical item identity is separately counted when provider eligibility cannot be established. Durable historical cursor progression remains separate; no full production acceptance from bounded synthetic output or CI."
         }
       ]
     },

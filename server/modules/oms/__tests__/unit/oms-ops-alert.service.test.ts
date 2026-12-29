@@ -128,6 +128,23 @@ describe("oms-ops-alert.service", () => {
     expect((await send(7000, [masked])).sent).toBe(true);
   });
 
+  it("does not clear a prior canonical package alert during an unavailable observation", async () => {
+    const fetchImpl = vi.fn(async () => new Response(null, {status:204}));
+    const debt = {code:"CANONICAL_WRITEBACK_NEEDS_REVIEW",severity:"critical" as const,count:1,message:"unconfirmed",sample:[]};
+    const unavailable = {code:"CANONICAL_WRITEBACK_HEALTH_UNAVAILABLE",severity:"critical" as const,count:1,message:"unknown",sample:[]};
+    const complete: NonNullable<OmsOpsHealthSummary["canonicalWriteback"]> = {windowDays:14,scope:"directly_identified_canonical_only",unresolvedIdentityItems:0,scopes:0,complete:0,unconfirmed:0,retrying:0,dead:0,review:0,missing:0,exceptions:[]};
+    const send = (time:number, issues:OmsOpsHealthSummary["issues"], missing=false) => sendOmsOpsAlert(health({
+      generatedAt:new Date(time).toISOString(),issues,canonicalWriteback:missing?null:complete,
+    }), {webhookUrl:"https://example.test/webhook",fetchImpl,nowMs:time,cooldownMs:60_000});
+    expect((await send(1000,[debt])).sent).toBe(true);
+    expect((await send(2000,[unavailable],true)).sent).toBe(true);
+    await send(3000,[unavailable],true);
+    expect((await send(4000,[debt])).sent).toBe(false);
+    await send(5000,[]);
+    await send(6000,[]);
+    expect((await send(7000,[debt])).sent).toBe(true);
+  });
+
   it("sends a Discord-compatible payload for critical health", async () => {
     const fetchImpl = vi.fn(async () => ({ ok: true, status: 204 })) as unknown as typeof fetch;
 
