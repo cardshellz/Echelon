@@ -18,6 +18,7 @@ async function mount(page: Page, technical: boolean, controlTowerView = true, re
     const zero = {attention:0,inProgress:0,waiting:0,resolved:0};
     const domains = {oms:0,wms:0,shipping:0,inventory:0,procurement:0};
     const payloads: Record<string, unknown> = {
+      "/api/warehouse-holds": { total: 0, overdue: 0, rows: [] },
       "/api/auth/me": staffAuthorityFixture({user:{id:"audit-user",username:"audit",role:"admin"},permissions:[...(controlTowerView ? ["operations:view"] : []), ...(technical ? ["operations:view_technical","orders:view","picking:view",...(inventory ? ["inventory:view"] : []),...(shipments ? ["shipments:view"] : []),...(edit ? ["orders:edit"] : []), ...(receiving ? ["purchasing:view"] : [])] : [])],systemRoles:["admin"]}),
       "/api/operations/control-tower/v2/groups": {generatedAt:"2026-12-22T00:00:00Z",totalGroups:0,totalAffectedRecords:0,viewCounts:zero,viewAffectedRecords:zero,domainCounts:domains,domainAffectedRecords:domains,groups:[],nextCursor:null},
       "/api/operations/control-tower/v2/flow-overview": {status:"pending",stale:false,staleAfterMinutes:10,snapshot:null,lastAttempt:null},
@@ -46,6 +47,20 @@ async function mount(page: Page, technical: boolean, controlTowerView = true, re
   await expect(page.getByRole("heading",{name:"Operations Control Tower"})).toBeVisible();
   return {requests,writes};
 }
+test("Control Tower opens the hold queue from its summary without loading technical evidence", async ({page}) => {
+  const state = await mount(page, true);
+  await page.getByRole("button", { name: /Holds & exceptions.*0 overdue/ }).click();
+  await expect(page.getByText("No active holds.", { exact: true })).toBeVisible();
+  expect(state.requests).not.toContain("/api/operations/technical-audit/catalog");
+  expect(state.writes).toEqual([]);
+});
+
+test("Control Tower omits hold counts and requests without order access", async ({page}) => {
+  const state = await mount(page, false);
+  await expect(page.getByRole("button", { name: /Holds & exceptions/ })).toHaveCount(0);
+  expect(state.requests).not.toContain("/api/warehouse-holds");
+});
+
 test("Control Tower exposes read-only source map, request evidence and exact order diagnosis", async ({page}) => {
   const state = await mount(page, true);
   expect(state.requests).not.toContain("/api/operations/technical-audit/catalog");

@@ -27,6 +27,9 @@ function heldOrder(warehouseStatus: "ready" | "in_progress", onHold = 0) {
 
 async function mount(page: Page, warehouseStatus: "ready" | "in_progress", options: {
   failRemoveHold?: boolean;
+  partial?: boolean;
+  reviewAllowed?: boolean;
+  queue?: boolean;
   failReleaseAssignment?: boolean;
   orderHold?: boolean;
   editLocked?: boolean;
@@ -40,6 +43,10 @@ async function mount(page: Page, warehouseStatus: "ready" | "in_progress", optio
   const order = { ...heldOrder(warehouseStatus, options.orderHold ? 1 : 0), orderEditLocked: options.editLocked ?? false };
   if (options.editLocked) {
     order.items.forEach(item => { item.onHold = false; item.pickedQuantity = 0; item.fulfilledQuantity = 0; item.status = "pending"; });
+  }
+  if (options.partial) {
+    order.items[0].quantity = 2;
+    order.items[0].status = "in_progress";
   }
   if (options.operationCase) order.items[1].onHold=false;
   if (options.operationCase === "unpick_retry") {
@@ -79,6 +86,27 @@ async function mount(page: Page, warehouseStatus: "ready" | "in_progress", optio
         "/api/auth/me": staffAuthorityFixture({ user: { id: options.userId ?? "picker", username: "picker", displayName: "Test picker", role: options.role ?? "picker" }, permissions: options.permissions ?? ["orders:hold", "picking:view", "picking:perform"], systemRoles: [options.role ?? "picker"] }),
         "/api/picking/queue": child ? [order, child] : next ? [order, next] : [order],
         "/api/orders/exceptions": [],
+        "/api/warehouse-holds": {
+          total:2,overdue:1,rows:[
+            {orderId:101,orderNumber:"#HOLD-TEST",itemId:202,sku:"HELD-C1000",kind:"manual",owner:"warehouse",
+              overdue:true,reason:"Missing inventory",note:"Check bin",sync:"processed",placedBy:"Test picker",lastDecision:null,
+              placedAt:"2026-10-03T10:00:00Z",reviewAt:"2026-10-03T10:30:00Z"},
+            {orderId:102,orderNumber:"#EDIT",itemId:null,sku:null,kind:"system",owner:null,overdue:false,
+              reason:"Order edit in progress",note:null,sync:"unknown",placedBy:null,lastDecision:null,placedAt:null,reviewAt:null},
+          ],
+        },
+        "/api/orders/101/holds": {
+          orderId: 101, orderNumber: order.orderNumber, version: "a".repeat(64), blocked: null,
+          canReview: !!options.reviewAllowed, canOverride: false, wholeHeld: !!order.onHold,
+          items: order.items.map(item => ({ id:item.id, sku:item.sku, quantity:item.quantity,
+            eligible: !item.onHold && !item.pickedQuantity })),
+          holds: order.onHold || order.items[1].onHold ? [{
+            orderId:101, orderNumber:order.orderNumber, itemId: order.onHold ? null : 202,
+            sku:order.onHold ? null : "HELD-C1000", kind:"manual", owner:"warehouse", overdue:false,
+            note:null,reason:"Missing inventory",sync:"processed",placedBy:"Test picker",lastDecision:null,
+            placedAt:"2026-10-03T10:00:00Z",reviewAt:"2026-10-03T10:30:00Z",
+          }] : [],
+        },
         "/api/warehouses/1/fifo": { enabled: false },
         "/api/picking/corrections": [],
         "/api/picking/replen-bins": { replenBins: {} },
@@ -88,14 +116,21 @@ async function mount(page: Page, warehouseStatus: "ready" | "in_progress", optio
       if (Object.prototype.hasOwnProperty.call(replies, path)) return route.fulfill({ json: replies[path] });
     } else {
       writes.push({ path, body: request.postDataJSON() });
+      if (path === "/api/orders/101/items/202/review-hold") {
+        return route.fulfill({json:{orderId:101,itemId:202,action:"assign",sync:"processed",replayed:false}});
+      }
+      if (path === "/api/orders/101/items/202/hold") {
+        order.items[1].onHold = true;
+        return route.fulfill({json:{orderId:101,itemId:202,action:"place",sync:"queued",replayed:false}});
+      }
       if (path === "/api/orders/101/items/202/release-hold") {
         if (options.failRemoveHold) return route.fulfill({ status: 409, json: { error: "Hold removal rejected by server" } });
         order.items[1].onHold = false;
-        return route.fulfill({ json: { ok: true, heldShipmentId: 301, action: "push" } });
+        return route.fulfill({ json: { orderId:101,itemId:202,action:"release",sync:"queued",replayed:false } });
       }
       if (path === "/api/orders/101/release-hold") {
         order.onHold = 0;
-        return route.fulfill({ json: order });
+        return route.fulfill({ json: { orderId:101,itemId:null,action:"release",sync:"queued",replayed:false } });
       }
       if (path === "/api/picking/orders/101/release" || (child && path === "/api/picking/orders/102/release")) {
         if (options.failReleaseAssignment) return route.fulfill({ status: 409, json: { error: "Assignment release rejected by server" } });
@@ -140,23 +175,121 @@ async function mount(page: Page, warehouseStatus: "ready" | "in_progress", optio
     unexpected.push(`${request.method()} ${path}`);
     return route.fulfill({ status: 500, json: { error: `Unexpected test request: ${path}` } });
   });
+  if (options.queue) {
+    await page.goto(harnessPath + "?queue");
+    await expect(page.getByText("1 overdue",{exact:true})).toBeVisible();
+    return {order,child,writes,unexpected};
+  }
   await page.goto(harnessPath);
   await page.getByRole("button", { name: options.operationCase === "claim_source" || options.operationCase === "inline_case" ? /^1 Ready$/ : options.operationCase === "unpick_retry" ? /^1 Active$/ : /^1 Hold$/ }).click();
   await expect(page.getByTestId(child ? "card-order-combined-7" : "card-order-101")).toBeVisible();
   return { order, child, writes, unexpected };
 }
 
-test("Remove hold targets the held line, not the picker assignment or previous picks", async ({ page }) => {
-  const state = await mount(page, "in_progress");
-  await expect(page.getByRole("button", { name: "Remove hold", exact: true })).toBeVisible();
+const more = (page: Page) => page.getByRole("button",{name:"More actions for #HOLD-TEST"});
+async function openReview(page: Page) {
+  await more(page).click();
+  await page.getByRole("menuitem",{name:/Review holds/}).click();
+}
+
+async function release(page: Page, whole = false, selected = false) {
+  if (!selected) {
+    await openReview(page);
+    await page.getByLabel("Which hold needs review?").click();
+    await page.getByRole("option",{name:whole ? /Entire order/ : /HELD-C1000/}).click();
+  }
+  await page.getByLabel("Decision",{exact:true}).click();
+  await page.getByRole("option",{name:"Release selected hold"}).click();
+  const confirm = page.getByRole("button",{name:whole ? "Release order hold" : "Release line hold"});
+  await expect(confirm).toBeDisabled();
+  await page.getByLabel("Resolution or next step").fill("Verified with lead");
+  await confirm.click();
+}
+const releaseBody = {action:"release",commandId:expect.any(String),version:"a".repeat(64),note:"Verified with lead"};
+
+test("the management queue surfaces overdue holds and keeps system locks read-only",async ({page})=>{
+  const state = await mount(page,"ready",{queue:true,reviewAllowed:true,role:"lead",
+    permissions:["operations:view","orders:view","orders:hold","orders:resolve_exception"]});
+  await expect(page.getByText("Escalated to management")).toBeVisible();
+  await expect(page.getByText(/Order edit in progress/)).toBeVisible();
+  await expect(page.getByRole("link",{name:"#HOLD-TEST"})).toHaveAttribute("href","/orders?orderId=101");
+  const review = page.getByRole("button",{name:"Review hold",exact:true});
+  await expect(review).toHaveCount(1);
+  await review.click();
+  await page.getByLabel("Decision",{exact:true}).click();
+  await expect(page.getByRole("option",{name:/override/i})).toHaveCount(0);
+  await page.getByRole("option",{name:"Reassign team"}).click();
+  await page.getByLabel("Responsible team").click();
+  await page.getByRole("option",{name:"Customer service"}).click();
+  const save=page.getByRole("button",{name:"Reassign hold"});
+  await expect(save).toBeDisabled();
+  await page.getByLabel("Resolution or next step").fill("Awaiting customer");
+  await save.click();
+  await expect(page.getByText("Hold reassigned", { exact: true })).toBeVisible();
+  expect(state.order.items[1].onHold).toBe(true);
+  expect(state.writes).toEqual([{path:"/api/orders/101/items/202/review-hold",body:{
+    commandId:expect.any(String),version:"a".repeat(64),action:"assign",note:"Awaiting customer",team:"service",
+  }}]);
+  expect(state.unexpected).toEqual([]);
+});
+
+test("a whole-order pause shows every SKU and the review policy before confirmation",async ({page})=>{
+  const state = await mount(page,"ready",{operationCase:"claim_source"});
+  await more(page).click();
+  await page.getByRole("menuitem",{name:/Report a problem/}).click();
+  await page.getByLabel("What needs to stop?").click();
+  await page.getByRole("option",{name:/Entire order/}).click();
+  await page.getByLabel("Reason",{exact:true}).click();
+  await page.getByRole("option",{name:"Address issue"}).click();
+  await expect(page.getByText(/Customer service · 2 hours/)).toBeVisible();
+  await expect(page.getByText(/PICKED-P1 × 1/)).toBeVisible();
+  await expect(page.getByText(/HELD-C1000 × 2/)).toBeVisible();
+  await expect(page.getByRole("button",{name:"Hold all 3 units"})).toBeEnabled();
+  await page.getByLabel("Reason",{exact:true}).click();
+  await page.getByRole("option",{name:"Customer request"}).click();
+  await expect(page.getByRole("button",{name:"Hold all 3 units"})).toBeDisabled();
+  await page.getByLabel(/Review by/).fill("2001-01-01T10:00");
+  await expect(page.getByRole("alert")).toContainText("Choose a future time");
+  await page.getByRole("button",{name:"Cancel",exact:true}).click();
+  expect(state.writes).toEqual([]);
+});
+
+test("opening or cancelling cannot hold an order, and a line requires an explicit reason", async ({page})=>{
+  const state = await mount(page,"ready",{operationCase:"claim_source"});
+  const open = async () => {
+    await more(page).click();
+    await page.getByRole("menuitem",{name:/Report a problem/}).click();
+  };
+  await open();
+  await expect(page.getByRole("button",{name:"Confirm hold"})).toBeDisabled();
+  await page.getByRole("button",{name:"Cancel",exact:true}).click();
+  expect(state.writes).toEqual([]);
+  await open();
+  await page.getByLabel("What needs to stop?").click();
+  await expect(page.getByRole("option",{name:/PICKED-P1/})).toBeDisabled();
+  await page.getByRole("option",{name:/HELD-C1000/}).click();
+  const confirm = page.getByRole("button",{name:"Hold 2 units"});
+  await expect(confirm).toBeDisabled();
+  await page.getByLabel("Reason",{exact:true}).click();
+  await page.getByRole("option",{name:"Other",exact:true}).click();
+  await expect(confirm).toBeDisabled();
+  await page.getByLabel("What should the lead check?").fill("Damaged carton");
+  expect(state.writes).toEqual([]);
+  await confirm.click();
+  await expect(page.getByText("Hold recorded",{exact:true})).toBeVisible();
+  expect(state.writes).toEqual([{path:"/api/orders/101/items/202/hold",body:{
+    commandId:expect.any(String),version:"a".repeat(64),reason:"other",note:"Damaged carton",
+  }}]);
+  expect(state.unexpected).toEqual([]);
+});
+
+test("reviewers can clear just the held line without releasing the assignment or prior picks", async ({ page }) => {
+  const state = await mount(page, "in_progress",{reviewAllowed:true});
   await expect(page.getByRole("button", { name: "Release picking assignment", exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Release", exact: true })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Release order", exact: true })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Force", exact: true })).toHaveCount(0);
-  await page.screenshot({ path: test.info().outputPath("hold-and-release-controls.png"), animations: "disabled" });
-  await page.getByRole("button", { name: "Remove hold", exact: true }).click();
-  await expect(page.getByText("Hold removed", { exact: true })).toBeVisible();
-  expect(state.writes).toEqual([{ path: "/api/orders/101/items/202/release-hold", body: {} }]);
+  await expect(page.getByRole("button", { name: "Remove hold", exact: true })).toHaveCount(0);
+  await release(page);
+  await expect(page.getByText("Selected hold released", { exact: true })).toBeVisible();
+  expect(state.writes).toEqual([{ path: "/api/orders/101/items/202/release-hold", body: releaseBody }]);
   expect(state.order).toMatchObject({ warehouseStatus: "in_progress", assignedPickerId: "picker", pickedCount: 1 });
   expect(state.order.items[0]).toMatchObject({ pickedQuantity: 1, fulfilledQuantity: 1 });
   expect(state.order.items[1]).toMatchObject({ onHold: false, pickedQuantity: 0, fulfilledQuantity: 0 });
@@ -169,7 +302,7 @@ test("Release picking assignment leaves the item hold and picks intact", async (
   await expect(page.getByText("Picking assignment released", { exact: true })).toBeVisible();
   await expect(page.getByText("Picking assignment ended. Pick progress and holds are preserved.", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Release picking assignment", exact: true })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Remove hold", exact: true })).toBeVisible();
+  await expect(more(page)).toBeVisible();
   expect(state.writes).toEqual([{ path: "/api/picking/orders/101/release", body: { expectedAssignment: { assignedPickerId: "picker", startedAt: "2026-10-03T10:00:00.000Z" } } }]);
   expect(state.order).toMatchObject({ warehouseStatus: "ready", assignedPickerId: null, pickedCount: 1 });
   expect(state.order.items[0]).toMatchObject({ pickedQuantity: 1, fulfilledQuantity: 1 });
@@ -177,33 +310,35 @@ test("Release picking assignment leaves the item hold and picks intact", async (
   expect(state.unexpected).toEqual([]);
 });
 
-test("a held order not currently being picked only offers Remove hold", async ({ page }) => {
+test("a picker can inspect the reason but cannot remove the hold", async ({ page }) => {
   const state = await mount(page, "ready");
-  await expect(page.getByRole("button", { name: "Remove hold", exact: true })).toBeVisible();
+  await expect(more(page)).toBeVisible();
   await expect(page.getByRole("button", { name: "Release picking assignment", exact: true })).toHaveCount(0);
   await expect(page.getByTestId("button-force-release-101")).toHaveCount(0);
+  await openReview(page);
+  await expect(page.getByText("A supervisor must review this hold.")).toBeVisible();
+  await expect(page.getByLabel("Decision",{exact:true})).toHaveCount(0);
   expect(state.writes).toEqual([]);
   expect(state.unexpected).toEqual([]);
 });
 
 test("whole-order hold removal uses the hold endpoint and names the correct result", async ({ page }) => {
-  const state = await mount(page, "ready", { orderHold: true });
-  await page.getByRole("button", { name: "Remove hold", exact: true }).click();
-  await expect(page.getByText("The order hold on #HOLD-TEST has been removed.", { exact: true })).toBeVisible();
-  expect(state.writes).toEqual([{ path: "/api/orders/101/release-hold", body: null }]);
+  const state = await mount(page, "ready", { orderHold: true,reviewAllowed:true });
+  await release(page,true);
+  await expect(page.getByText("Selected hold released", { exact: true })).toBeVisible();
+  expect(state.writes).toEqual([{ path: "/api/orders/101/release-hold", body: releaseBody }]);
   expect(state.order.items[0].pickedQuantity).toBe(1);
   expect(state.unexpected).toEqual([]);
 });
 
 test("failed hold removal stays held and does not fall back to releasing the order", async ({ page }) => {
-  const state = await mount(page, "in_progress", { failRemoveHold: true });
-  await page.getByRole("button", { name: "Remove hold", exact: true }).click();
-  await expect(page.getByText("Couldn't remove hold", { exact: true })).toBeVisible();
+  const state = await mount(page, "in_progress", { failRemoveHold: true,reviewAllowed:true });
+  await release(page);
   await expect(page.getByText("Hold removal rejected by server", { exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Remove hold", exact: true })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Refresh review" })).toBeEnabled();
   expect(state.order.items[1].onHold).toBe(true);
   expect(state.order.warehouseStatus).toBe("in_progress");
-  expect(state.writes).toEqual([{ path: "/api/orders/101/items/202/release-hold", body: {} }]);
+  expect(state.writes).toEqual([{ path: "/api/orders/101/items/202/release-hold", body: releaseBody }]);
   expect(state.unexpected).toEqual([]);
 });
 
@@ -238,7 +373,7 @@ for (const role of ["picker", "admin"]) {
     const state = await mount(page, "in_progress", { userId: "someone-else", role });
     await expect(page.getByRole("button", { name: "Release picking assignment", exact: true })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Recover stuck order", exact: true })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Remove hold", exact: true })).toBeVisible();
+    await expect(more(page)).toBeVisible();
     expect(state.writes).toEqual([]);
   });
 }
@@ -287,8 +422,8 @@ test("a partial combined release reports the failure and retries only the still-
   expect(state.unexpected).toEqual([]);
 });
 
-test("the active pick screen distinguishes Release picking assignment from a line's Remove hold menu", async ({ page }) => {
-  const state = await mount(page, "in_progress");
+test("the active pick screen distinguishes Release picking assignment from a line's review menu", async ({ page }) => {
+  const state = await mount(page, "in_progress",{partial:true,reviewAllowed:true});
   await page.getByTestId("card-order-101").click();
   await expect(page.getByTestId("button-release-active-order")).toHaveText("Release picking assignment");
   await expect(page.getByTestId("button-release-active-order")).toBeVisible();
@@ -300,13 +435,16 @@ test("the active pick screen distinguishes Release picking assignment from a lin
     expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(page.viewportSize()!.width);
   }
   await page.screenshot({ path: test.info().outputPath("active-pick-controls.png"), animations: "disabled" });
+  await expect(page.getByTestId("button-plus-202")).toBeDisabled();
+  await expect(page.getByTestId("button-pick-202")).toBeDisabled();
   await page.getByTestId("button-more-202").click();
-  await expect(page.getByRole("menuitem", { name: "Remove hold", exact: true })).toBeVisible();
-  await page.getByRole("menuitem", { name: "Remove hold", exact: true }).click();
-  await expect(page.getByText("Hold removed", { exact: true })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: "Review line hold", exact: true })).toBeVisible();
+  await page.getByRole("menuitem", { name: "Review line hold", exact: true }).click();
+  await release(page,false,true);
+  await expect(page.getByText("Selected hold released", { exact: true })).toBeVisible();
   expect(state.writes).toEqual([
     { path: "/api/picking/orders/101/claim", body: { claimSource: "active_resume" } },
-    { path: "/api/orders/101/items/202/release-hold", body: {} },
+    { path: "/api/orders/101/items/202/release-hold", body: releaseBody },
   ]);
   expect(state.order.warehouseStatus).toBe("in_progress");
   expect(state.order.items[0]).toMatchObject({ pickedQuantity: 1, fulfilledQuantity: 1 });

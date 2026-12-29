@@ -28,6 +28,7 @@ import {
 } from "./channel-fulfillment-authority.handoff";
 import type { ChannelFulfillmentAuthorityService } from "./channel-fulfillment-authority.service";
 import { logger } from "../../../platform/observability/logger";
+import { shopifyRetryHttpFailure } from "./shopify-update-failure";
 
 const MAX_ATTEMPTS = 5;
 const SHOPIFY_PUSH_CLIENT_NOT_SET = "shopify_push_client_not_set";
@@ -1057,10 +1058,11 @@ async function loadOpenShipmentEngineRefs(
   dbArg: any,
   eng: any,
   wmsOrderId: number,
+  releasing = false,
 ): Promise<Array<{ engine: string; engineOrderRef: string; engineShipmentRef?: string }>> {
   const { engineRefFromRow } = await import("../../shipping/engine-and-reconcile.api");
   const shipments = await dbArg.execute(sql`
-    SELECT id, held, shipping_engine, engine_order_ref, engine_shipment_ref,
+    SELECT id, held, requires_review, shipping_engine, engine_order_ref, engine_shipment_ref,
            shipstation_order_id, shipstation_order_key
     FROM wms.outbound_shipments
     WHERE order_id = ${wmsOrderId}
@@ -1069,6 +1071,8 @@ async function loadOpenShipmentEngineRefs(
   `);
   const refs: Array<{ engine: string; engineOrderRef: string; engineShipmentRef?: string }> = [];
   for (const row of shipments.rows ?? []) {
+    // A warehouse release cannot lift a shipment quarantine, even with a saved provider ID.
+    if (releasing && (row.held === true || row.requires_review === true)) continue;
     const saved = engineRefFromRow(row as any);
     if (saved) {
       refs.push(saved);
@@ -1793,7 +1797,7 @@ export async function dispatchShipStationHoldSyncRetry(
   try {
     let touched = 0;
     if (eng) {
-      for (const ref of await loadOpenShipmentEngineRefs(dbArg, eng, wmsOrderId)) {
+      for (const ref of await loadOpenShipmentEngineRefs(dbArg, eng, wmsOrderId, mode === "release")) {
         if (mode === "hold") { await eng.hold(ref); } else { await eng.releaseHold(ref); }
         touched++;
       }
@@ -2787,7 +2791,7 @@ async function processPendingWebhooksBatch(
           await markRowSuccess(defaultDb, item as any);
           logger.info("oms.webhook_retry_worker", { message: `${LOG_PREFIX} Item ${item.id} (${item.topic}) succeeded` });
         } else {
-          throw new Error(`Local API returned ${res.status}`);
+          throw new Error(shopifyRetryHttpFailure(item.topic, res));
         }
       } catch (itemErr: any) {
         const { status, attempts, nextRetryAt, applied } = await recordRetryFailure(

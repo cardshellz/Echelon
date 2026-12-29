@@ -58,6 +58,7 @@ function runnerFixture() {
 describe("PostgreSQL CI coverage and isolation", () => {
   it("preserves prior coverage with the explicitly retired duplicate invoice owner, the retired bulk policy writer suite and reviewed additions", () => {
     const addedSuites = [
+      "server/modules/orders/__tests__/integration/warehouse-holds.integration.test.ts",
       "server/modules/procurement/__tests__/integration/po-advance.integration.test.ts",
       "server/modules/procurement/__tests__/integration/ap-invoice-settlement.integration.test.ts",
       "server/modules/procurement/__tests__/integration/ap-completion.integration.test.ts",

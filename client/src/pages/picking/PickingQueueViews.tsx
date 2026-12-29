@@ -1,3 +1,5 @@
+import type { HoldTarget } from "@/features/holds/hold-api";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import React from "react";
 import {
   AlertTriangle,
@@ -214,11 +216,8 @@ export interface PickingQueueViewProps {
   flashingOrderId: string | null;
   setFlashingOrderId: (id: string | null) => void;
   priorityMutation: { mutate: (vars: { orderId: number; priority: number | "reset" }) => void };
-  holdMutation: { mutate: (orderId: number) => void };
-  releaseHoldMutation: { mutate: (orderId: number) => void; isPending: boolean };
-  releaseLineHoldMutation: { mutate: (vars: { wmsOrderId: number; itemId: number }) => void; isPending: boolean };
+  openHold: (target: HoldTarget) => void;
   releaseMutation: { isPending: boolean };
-  getSubOrderIds: (id: string) => number[];
   canReleaseOrder: (id: string) => boolean;
   handleReleaseOrder: (id: string) => void;
   selectedCompletedOrder: SingleOrder | null;
@@ -267,11 +266,8 @@ export function PickingQueueView({
   flashingOrderId,
   setFlashingOrderId,
   priorityMutation,
-  holdMutation,
-  releaseHoldMutation,
-  releaseLineHoldMutation,
+  openHold,
   releaseMutation,
-  getSubOrderIds,
   canReleaseOrder,
   handleReleaseOrder,
   selectedCompletedOrder,
@@ -310,16 +306,12 @@ export function PickingQueueView({
     // History renders its own server-paged read model, never action cards.
     if (activeFilter === "done" || item.status === "completed") return false;
 
-    // By default, hide held items unless filtering for "hold". Line-level
-    // holds count too: the order has no pickable work left.
-    const itemOnHold = ("orderEditLocked" in item && item.orderEditLocked) || ("onHold" in item && item.onHold) || hasHeldLine(item);
-    if (activeFilter !== "hold" && itemOnHold) return false;
-
-    // Apply status filter
-    if (activeFilter === "ready" && (item.status !== "ready" || itemOnHold)) return false;
+    const blocked = isPickerOrderBlocked(item);
+    if (activeFilter !== "hold" && blocked) return false;
+    if (activeFilter === "ready" && (item.status !== "ready" || blocked)) return false;
     if (activeFilter === "active" && item.status !== "in_progress") return false;
     if (activeFilter === "rush" && item.priority < 9999) return false;
-    if (activeFilter === "hold" && !itemOnHold) return false;
+    if (activeFilter === "hold" && !blocked && !hasHeldLine(item)) return false;
     if (activeFilter === "combined" && !("isCombinedGroup" in item && (item as any).isCombinedGroup)) return false;
 
     // Apply search filter
@@ -913,7 +905,7 @@ export function PickingQueueView({
                                     {(order as any).sortRank && <>{" · rank="}{(order as any).sortRank}</>}
                                   </div>
                                 )}
-                                {/* Admin action buttons (Bump / Normal / Hold / Remove hold) — kept inline */}
+                                {/* Priority actions and the scoped problem menu */}
                                 {(canChangePriority || canManageHolds) && (
                                   <div className="text-[10px] text-muted-foreground/70 flex items-center gap-2 mt-0.5">
                                     {canChangePriority && order.status === "ready" && !isPickerOrderBlocked(order) && order.priority < 9999 && (
@@ -946,45 +938,27 @@ export function PickingQueueView({
                                         Normal
                                       </button>
                                     )}
-                                    {canManageHolds && order.status === "ready" && !isPickerOrderBlocked(order) && (
-                                      <button
-                                        className="text-slate-600 hover:text-slate-700 flex items-center gap-0.5 font-medium"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          setFlashingOrderId(order.id);
-                                          holdMutation.mutate(parseInt(order.id));
-                                          setTimeout(() => setFlashingOrderId(null), 600);
-                                        }}
-                                        data-testid={`button-hold-${order.id}`}
-                                      >
-                                        <Pause className="h-3 w-3" />
-                                        Hold
-                                      </button>
-                                    )}
-                                    {canManageHolds && !order.orderEditLocked && (order.onHold || hasHeldLine(order)) && (
-                                      <button
-                                        className="text-emerald-600 hover:text-emerald-700 flex items-center gap-0.5 font-medium"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          setFlashingOrderId(order.id);
-                                          if (order.onHold) {
-                                            for (const subId of getSubOrderIds(order.id)) {
-                                              releaseHoldMutation.mutate(subId);
-                                            }
-                                          }
-                                          // An order can sit under Hold because of a held line alone.
-                                          for (const heldItem of order.items.filter((item) => item.onHold)) {
-                                            releaseLineHoldMutation.mutate({ wmsOrderId: heldItem.wmsOrderId, itemId: heldItem.id });
-                                          }
-                                          setTimeout(() => setFlashingOrderId(null), 600);
-                                        }}
-                                        data-testid={`button-release-hold-${order.id}`}
-                                        disabled={releaseHoldMutation.isPending || releaseLineHoldMutation.isPending}
-                                        title="Remove the order and line holds. This does not end the picking assignment."
-                                      >
-                                        <Play className="h-3 w-3" />
-                                        Remove hold
-                                      </button>
+                                    {canManageHolds && !order.orderEditLocked && (
+                                      <DropdownMenu>
+                                        <DropdownMenuTrigger asChild>
+                                          <Button type="button" variant="outline" size="sm" onClick={e=>e.stopPropagation()}
+                                            aria-label={"More actions for " + order.orderNumber}>More…</Button>
+                                        </DropdownMenuTrigger>
+                                        <DropdownMenuContent onClick={e=>e.stopPropagation()}>
+                                          {(order.combinedOrders ?? [order]).map(part => (
+                                            <React.Fragment key={part.id}>
+                                              {(!order.onHold || order.isCombinedGroup) &&
+                                                <DropdownMenuItem onSelect={()=>openHold({orderId:Number(part.id)})}>
+                                                  Report a problem · {part.orderNumber}
+                                                </DropdownMenuItem>}
+                                              {(order.onHold || hasHeldLine(order)) &&
+                                                <DropdownMenuItem onSelect={()=>openHold({orderId:Number(part.id),review:true})}>
+                                                  Review holds · {part.orderNumber}
+                                                </DropdownMenuItem>}
+                                            </React.Fragment>
+                                          ))}
+                                        </DropdownMenuContent>
+                                      </DropdownMenu>
                                     )}
                                   </div>
                                 )}
@@ -1010,6 +984,7 @@ export function PickingQueueView({
                                 {getChannelBadgeStyle(order.channelProvider).label}
                               </Badge>
                             )}
+                            {!order.onHold && hasHeldLine(order) && <Badge variant="outline">Line held</Badge>}
                             {order.onHold && <Badge variant="outline" className="text-[9px] px-1.5 py-0.5 border-slate-400 text-slate-600 bg-slate-100">HOLD</Badge>}
                             {order.orderEditLocked && <Badge variant="outline" className="text-xs">ORDER EDIT LOCK</Badge>}
                             {order.priority >= 9999 && !isPickerOrderBlocked(order) && <Badge variant="destructive" className="text-[9px] px-1.5 py-0.5">🔼 BUMPED</Badge>}
@@ -1115,10 +1090,14 @@ export function PickingQueueView({
 }
 
 export function PickingExceptionsView({
+  canManageHolds,
+  openHold,
   exceptionOrders,
   setView,
   resolveExceptionMutation,
 }: {
+  canManageHolds: boolean;
+  openHold: (target: HoldTarget) => void;
   exceptionOrders: OrderWithItems[];
   setView: (view: PickingViewState) => void;
   resolveExceptionMutation: {
@@ -1227,30 +1206,22 @@ export function PickingExceptionsView({
                             });
                           }
                         }}
-                        disabled={resolveExceptionMutation.isPending}
+                        disabled={resolveExceptionMutation.isPending || order.onHold || order.orderEditLocked}
                         data-testid={`button-ship-partial-${order.id}`}
                       >
                         <Truck className="h-4 w-4 mr-1" />
                         Ship Partial
                       </Button>
-                      <Button
+                      {canManageHolds && <Button
                         variant="outline"
                         size="sm"
-                        onClick={() => {
-                          if (confirm("Put this order on hold until all items are available?")) {
-                            resolveExceptionMutation.mutate({
-                              orderId: Number(order.id),
-                              resolution: "hold",
-                              notes: "Waiting for inventory",
-                            });
-                          }
-                        }}
-                        disabled={resolveExceptionMutation.isPending}
-                        data-testid={`button-hold-${order.id}`}
+                        onClick={() => openHold({orderId: Number(order.id), review: !!order.onHold})}
+                        disabled={resolveExceptionMutation.isPending || order.orderEditLocked}
+                        data-testid={`button-exception-hold-${order.id}`}
                       >
                         <Pause className="h-4 w-4 mr-1" />
-                        Hold Order
-                      </Button>
+                        {!!order.onHold ? "Review holds" : "Report a problem"}
+                      </Button>}
                       <Button
                         variant="outline"
                         size="sm"
@@ -1264,7 +1235,7 @@ export function PickingExceptionsView({
                             });
                           }
                         }}
-                        disabled={resolveExceptionMutation.isPending}
+                        disabled={resolveExceptionMutation.isPending || order.onHold || order.orderEditLocked}
                         data-testid={`button-resolve-${order.id}`}
                       >
                         <CheckCircle2 className="h-4 w-4 mr-1" />
@@ -1282,7 +1253,7 @@ export function PickingExceptionsView({
                             });
                           }
                         }}
-                        disabled={resolveExceptionMutation.isPending}
+                        disabled={resolveExceptionMutation.isPending || order.onHold || order.orderEditLocked}
                         data-testid={`button-cancel-${order.id}`}
                       >
                         <XCircle className="h-4 w-4 mr-1" />

@@ -174,7 +174,19 @@ export default function TechnicalAuditPanel() {
         <div className="divide-y rounded-md border max-h-72 overflow-auto">{groups.map(group => <div className="p-2 text-sm" key={`${group.kind}:${group.name}`}><p className="font-medium break-all">{group.name}</p><p className="text-xs text-muted-foreground">Completed {group.completed} · Rejected {group.rejected} · Failed {group.failed} · Disconnected {group.disconnected} · Max {group.maxDurationMs} ms</p></div>)}
           {groups.length === 0 && <p className="text-sm text-muted-foreground p-2">No attempts observed in this process.</p>}</div>
         <details className="text-sm"><summary className="font-medium cursor-pointer">Registered background jobs ({runtime.data.registeredJobs.length})</summary>
-          <div className="mt-2 divide-y rounded-md border max-h-72 overflow-auto">{runtime.data.registeredJobs.map(job => <div className="p-2" key={job.name}><p className="font-medium break-all">{job.name} · {job.disabled ? "disabled" : job.inFlight ? "running" : job.lastOutcome}</p><p className="text-xs text-muted-foreground">Last completion {job.lastCompletedAt ?? "not observed"} · Runs {job.runCount} · Errors {job.errorCount} · Lock skips {job.skippedLockHeldCount}</p></div>)}</div>
+          <p className="mt-2 text-xs text-muted-foreground">Registry and worker-wrapper observations are separate process-local evidence. Nested observations may describe the same work; do not add their counts. Wrapper completion is not proof of business recovery. Durable last-success history is not queried here.</p>
+          <div className="mt-2 divide-y rounded-md border max-h-72 overflow-auto">{runtime.data.registeredJobs.map(job => {
+            const localOutcome = job.lastOutcome === "never_run" || job.lastOutcome === "not_observed_in_process"
+              ? "not observed in this process" : job.lastOutcome;
+            return <div className="p-2" key={job.name}>
+              <p className="font-medium break-all">{job.name}{job.disabled ? " · disabled" : job.lockHeldInProcess ? " · advisory lock held in this process" : ""}</p>
+              <p className="text-xs text-muted-foreground">Registry: {job.inFlight ? "running" : localOutcome} · Last local completion {job.lastCompletedAt ?? "not observed"} · Runs {job.runCount} · Errors {job.errorCount} · Lock skips {job.skippedLockHeldCount}</p>
+              {job.workerObservations?.length ? job.workerObservations.map(({source,group}) => <div key={source} className="mt-1 text-xs break-all">
+                <p>{source === "advisory_lock_wrapper" ? "Advisory lock wrapper" : "Named worker"} ({group.name}): completed {group.completed} · failed {group.failed} · rejected {group.rejected} · disconnected {group.disconnected}</p>
+                <p className="text-muted-foreground">Latest terminal observation {group.latestOutcome ?? "unknown"} at {group.latestObservedAt ?? "unknown"} · Last observed completion {group.lastCompletedObservedAt ?? "not observed"} · Last non-success {group.lastNonSuccessObservedAt ?? "not observed"}</p>
+              </div>) : <p className="mt-1 text-xs text-muted-foreground">No linked worker attempts retained in this process.</p>}
+            </div>;
+          })}</div>
         </details>
         <h3 className="font-medium">Recent non-success attempts</h3>
         <div className="divide-y rounded-md border max-h-72 overflow-auto">{runtime.data.recentNonSuccess.slice(0, 25).map((event, i) => <div className="p-2 text-sm" key={i}><p className="font-medium break-all">{event.name} · {event.outcome} {event.status ?? ""}</p><p className="text-xs text-muted-foreground break-all">{event.observedAt} · Correlation {event.correlationId ?? "unavailable"}</p></div>)}

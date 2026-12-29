@@ -50,6 +50,9 @@ export async function installFixtures(page: Page, options: { permissions?: reado
       json = relationshipFixture({ kind: parts[4] as "purchase" | "shipment" | "receipt", id: Number(parts[5]) });
     }
     else if (path === "/api/auth/me") json = staffAuthorityFixture({ user: { id: "test-user", username: "test", role: "admin" }, permissions, systemRoles: ["admin"] });
+    else if (path === "/api/warehouse-holds" && new URL(request.url()).searchParams.get("summary") === "true") {
+      json = { total: 0, overdue: 0, rows: [] };
+    }
     else if (path === "/api/settings/procurement") json = { useNewPoEditor: true };
     else if (/^\/api\/purchase-orders\/\d+\/financial-evidence$/.test(path)) json = {
       purchaseOrderId: Number(path.split("/")[3]), currency: "USD", state: "complete",

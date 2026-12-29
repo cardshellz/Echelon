@@ -44,7 +44,7 @@ import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { getWmsOrderHoldState, isWmsOrderOnHold, isWmsOrderTerminal } from "@shared/wms-order-listing";
-import { holdOrder, releaseHoldOrder } from "@/lib/api";
+import { HoldDialog } from "@/features/holds/HoldDialog";
 import {
   Card,
   CardContent,
@@ -291,100 +291,16 @@ const priorityColors: Record<string, string> = {
 
 function LineItemHoldControls({ orderId, item }: { orderId: number; item: OrderItem }) {
   const { hasPermission } = useAuth();
-  const queryClient = useQueryClient();
-  const { toast } = useToast();
-  const [pickingReason, setPickingReason] = useState(false);
-  const [reason, setReason] = useState("Pre-order — not yet in stock");
-  const canHold = hasPermission("orders", "hold");
-
-  const invalidate = () => {
-    queryClient.invalidateQueries({ queryKey: ["/api/wms/orders"] });
-    queryClient.invalidateQueries({ queryKey: ["picking-queue"] });
-  };
-
-  const holdMutation = useMutation({
-    mutationFn: async (r: string) => {
-      const res = await fetch(`/api/orders/${orderId}/items/${item.id}/hold`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ reason: r }),
-      });
-      if (!res.ok) {
-        const e = await res.json().catch(() => ({}));
-        throw new Error(e.error || "Failed to hold line");
-      }
-      return res.json();
-    },
-    onSuccess: () => {
-      invalidate();
-      setPickingReason(false);
-      toast({ title: "Line held", description: "It won't ship until released." });
-    },
-    onError: (e: Error) => toast({ title: "Couldn't hold line", description: e.message, variant: "destructive" }),
-  });
-
-  const releaseMutation = useMutation({
-    mutationFn: async () => {
-      const res = await fetch(`/api/orders/${orderId}/items/${item.id}/release-hold`, { method: "POST" });
-      if (!res.ok) {
-        const e = await res.json().catch(() => ({}));
-        throw new Error(e.error || "Failed to release line");
-      }
-      return res.json();
-    },
-    onSuccess: () => {
-      invalidate();
-      toast({ title: "Hold released" });
-    },
-    onError: (e: Error) => toast({ title: "Couldn't release line", description: e.message, variant: "destructive" }),
-  });
-
-  if (item.onHold) {
-    return (
-      <div className="flex items-center gap-2 flex-wrap mt-2">
-        <Badge variant="outline" className="text-[10px] bg-amber-50 text-amber-700 border-amber-200">
-          <Clock className="h-3 w-3 mr-1" /> Held{item.holdReason ? ` · ${item.holdReason}` : ""}
-        </Badge>
-        {canHold && (
-          <Button size="sm" variant="outline" className="h-6 px-2 text-xs" disabled={releaseMutation.isPending} onClick={() => releaseMutation.mutate()}>
-            Release
-          </Button>
-        )}
-      </div>
-    );
-  }
-
-  if (!canHold) return null;
-  const holdable = item.status === "pending" && (item.pickedQuantity ?? 0) === 0;
-  if (!holdable) return null;
-
-  return (
-    <div className="mt-2">
-      {!pickingReason ? (
-        <Button size="sm" variant="outline" className="h-6 px-2 text-xs" onClick={() => setPickingReason(true)}>
-          <Clock className="h-3 w-3 mr-1" /> Hold line
-        </Button>
-      ) : (
-        <div className="flex items-center gap-2 flex-wrap">
-          <Select value={reason} onValueChange={setReason}>
-            <SelectTrigger className="h-7 w-auto text-xs"><SelectValue /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="Pre-order — not yet in stock">Pre-order — not yet in stock</SelectItem>
-              <SelectItem value="Awaiting restock">Awaiting restock</SelectItem>
-              <SelectItem value="Damaged / quality hold">Damaged / quality hold</SelectItem>
-              <SelectItem value="Customer request">Customer request</SelectItem>
-            </SelectContent>
-          </Select>
-          <Button size="sm" variant="outline" className="h-6 px-2 text-xs" disabled={holdMutation.isPending} onClick={() => holdMutation.mutate(reason)}>
-            Confirm hold
-          </Button>
-          <Button size="sm" variant="ghost" className="h-6 px-2 text-xs" onClick={() => setPickingReason(false)}>
-            Cancel
-          </Button>
-        </div>
-      )}
-    </div>
-  );
+  const [open, setOpen] = useState(false);
+  const eligible = item.onHold || (item.requiresShipping === 1 && item.status === "pending" && !item.pickedQuantity);
+  if (!eligible) return null;
+  return <div className="mt-2 flex flex-wrap items-center gap-2">
+    {item.onHold && <Badge variant="outline">Held · {item.holdReason || "Review required"}</Badge>}
+    {hasPermission("orders", "hold") && <Button size="sm" variant="outline" onClick={()=>setOpen(true)}>
+      {item.onHold ? "Review line hold" : "Report line problem"}
+    </Button>}
+    {open && <HoldDialog target={{orderId, itemId:item.id, review:item.onHold}} close={()=>setOpen(false)}/>}
+  </div>;
 }
 
 function CombineOrderItems({ orderId }: { orderId: number }) {
@@ -453,21 +369,9 @@ function OrderControlCard({ order }: { order: OrderDetail }) {
     onSettled: () => queryClient.invalidateQueries({ queryKey: ["/api/wms/orders"] }),
   });
 
-  const holdMutation = useMutation({
-    mutationFn: async () => {
-      if (!canHold || isWmsOrderTerminal(order) || holdState === "legacy_status") {
-        throw new Error("Order hold cannot be changed here");
-      }
-      if (isHeld) await releaseHoldOrder(order.id);
-      else await holdOrder(order.id);
-    },
-    onSuccess: () => toast({ title: isHeld ? "Order hold released" : "Order held" }),
-    onError: (error: Error) => toast({ title: "Error", description: error.message, variant: "destructive" }),
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ["/api/wms/orders"] }),
-  });
-
+  const [holdOpen, setHoldOpen] = useState(false);
   if ((!canPriority && !canHold) || isWmsOrderTerminal(order)) return null;
-  const pending = priorityMutation.isPending || holdMutation.isPending;
+  const pending = priorityMutation.isPending;
 
   return (
     <Card>
@@ -508,6 +412,7 @@ function OrderControlCard({ order }: { order: OrderDetail }) {
         {canHold && (
           <div className="space-y-2">
             <h4 className="text-sm font-semibold">Order Hold</h4>
+            {holdOpen && <HoldDialog target={{orderId:order.id,review:isHeld}} close={()=>setHoldOpen(false)}/>}
             {holdState === "legacy_status" ? (
               <p className="text-sm text-muted-foreground" role="status">Legacy warehouse hold status requires review before release.</p>
             ) : (
@@ -516,10 +421,10 @@ function OrderControlCard({ order }: { order: OrderDetail }) {
                 variant={isHeld ? "destructive" : "outline"}
                 className="w-full justify-start gap-2"
                 disabled={pending}
-                onClick={() => holdMutation.mutate()}
+                onClick={() => setHoldOpen(true)}
               >
                 <MinusCircle className="h-4 w-4" />
-                {isHeld ? "Release Hold" : "Hold Order"}
+                {isHeld ? "Review holds" : "Report a problem"}
               </Button>
             )}
           </div>
@@ -807,7 +712,7 @@ function OrderDetailPanel({ orderId, onClose }: { orderId: number; onClose: () =
                     {item.shortReason && (
                       <p className="text-xs text-red-500 mt-1">Short: {item.shortReason}</p>
                     )}
-                    <LineItemHoldControls orderId={order.id} item={item} />
+                    {!isWmsOrderTerminal(order) && <LineItemHoldControls orderId={order.id} item={item} />}
                   </div>
                 </div>
               </div>

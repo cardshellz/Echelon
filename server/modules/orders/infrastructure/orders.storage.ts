@@ -37,7 +37,6 @@ import {
   insertWmsOrderItems,
   persistWmsOrderItemPickProgress,
   reopenShortWmsOrderItemsForRepick,
-  setWmsOrderItemHoldState,
   setWmsOrderItemLocation,
   syncWmsOrderItemsFulfilledFromOms,
 } from "../../wms/order-intake-and-items.api";
@@ -290,10 +289,6 @@ export interface IOrderStorage {
   claimOrder(orderId: number, pickerId: string): Promise<Order | null>;
   updateOrderStatus(orderId: number, status: OrderStatus): Promise<Order | null>;
   updateOrderFields(orderId: number, updates: Partial<Order>): Promise<Order | null>;
-  holdOrder(orderId: number): Promise<Order | null>;
-  releaseHoldOrder(orderId: number): Promise<Order | null>;
-  holdOrderItem(itemId: number, reason: string): Promise<OrderItem | null>;
-  releaseOrderItem(itemId: number): Promise<OrderItem | null>;
   setOrderPriority(orderId: number, priority: number | "reset"): Promise<Order | null>;
 
   getOrderItems(orderId: number): Promise<OrderItem[]>;
@@ -968,36 +963,6 @@ export const orderMethods: IOrderStorage = {
       postPickStatus as WmsWarehouseStatus, "system:wms_progress", () => new Date()));
   },
 
-  async holdOrder(orderId: number): Promise<Order | null> {
-    const result = await updateWmsOrderByIdReturningInWms(db, orderId, { onHold: 1, heldAt: new Date() });
-    if (result[0]) await recomputeSortRank(orderId);
-    return result[0] || null;
-  },
-
-  async releaseHoldOrder(orderId: number): Promise<Order | null> {
-    const result = await updateWmsOrderByIdReturningInWms(db, orderId, { onHold: 0, heldAt: null });
-    if (result[0]) await recomputeSortRank(orderId);
-    return result[0] || null;
-  },
-
-  // Line-item hold (LINE-ITEM-HOLD-DESIGN.md P1): mark a single line held so it
-  // can be withheld from shipping while the rest of the order ships. Writes the
-  // intent only; the shipping behaviour (split + skip push) is P2.
-  async holdOrderItem(itemId: number, reason: string): Promise<OrderItem | null> {
-    return setWmsOrderItemHoldState(db, {
-      itemId,
-      onHold: true,
-      reason,
-    });
-  },
-
-  async releaseOrderItem(itemId: number): Promise<OrderItem | null> {
-    return setWmsOrderItemHoldState(db, {
-      itemId,
-      onHold: false,
-    });
-  },
-
   async setOrderPriority(orderId: number, priority: number | "reset"): Promise<Order | null> {
     const finalPriority = priority === "reset" ? 100 : priority;
     const result = await updateWmsOrderByIdReturningInWms(db, orderId, { priority: finalPriority });
@@ -1110,10 +1075,7 @@ export const orderMethods: IOrderStorage = {
       if (resolution !== "hold") {
         updates.warehouseStatus = newStatus;
       }
-      if (resolution === "resolved" || resolution === "ship_partial") {
-        updates.onHold = 0;
-        updates.heldAt = null;
-      }
+      // Exception resolution never owns a separately recorded warehouse hold.
 
       if (updates.warehouseStatus) {
         const { warehouseStatus: targetStatus, ...extraUpdates } = updates;
