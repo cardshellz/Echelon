@@ -1145,6 +1145,9 @@
   "oms.channel_fulfillment_receipts": [
     "modules/oms"
   ],
+  "oms.channel_writeback_scan_checkpoint": [
+    "modules/oms"
+  ],
   "oms.customer_account_native_cursors": [
     "modules/customer-account"
   ],

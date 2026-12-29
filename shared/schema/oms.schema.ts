@@ -6,7 +6,7 @@
  * The existing WMS pick/pack/ship flow (orders, order_items) is NOT modified.
  */
 
-import { pgTable, varchar, integer, bigint, timestamp, jsonb, text, boolean, uniqueIndex, index, pgSchema, numeric, uuid } from "drizzle-orm/pg-core";
+import { pgTable, varchar, integer, bigint, timestamp, jsonb, text, boolean, uniqueIndex, index, pgSchema, numeric, uuid, check } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
@@ -18,6 +18,19 @@ import { vendors } from "./procurement.schema";
 
 // Create the explicit PostgreSQL Namespace
 export const omsSchema = pgSchema("oms");
+
+/** Independent two-row historical scan bookkeeping; OMS is the sole writer. */
+export const channelWritebackScanCheckpoint = omsSchema.table("channel_writeback_scan_checkpoint", {
+  provider: text("provider").primaryKey(),
+  afterShipmentId: integer("after_shipment_id").notNull(),
+  throughShipmentId: integer("through_shipment_id").notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  check("channel_writeback_scan_checkpoint_provider_check", sql`${table.provider} IN ('shopify', 'ebay')`),
+  check("channel_writeback_scan_checkpoint_after_shipment_id_check", sql`${table.afterShipmentId} >= 0`),
+  check("channel_writeback_scan_checkpoint_check", sql`${table.throughShipmentId} >= ${table.afterShipmentId}`),
+]);
+
 
 // ============================================
 // OMS ORDERS — Unified order header

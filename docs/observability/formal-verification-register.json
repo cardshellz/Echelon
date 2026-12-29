@@ -870,7 +870,7 @@
               "caseName": "rolls back the additive writeback checkpoint migration without changing legacy shipment writes"
             }
           ],
-          "remainingProof": "Verify deployed scheduler and dashboard under ordinary production load and natural timeouts, directly identified canonical package scopes and separately counted unresolved identity, and durable historical checkpoint progression and wrap. No full production acceptance from bounded synthetic output or CI."
+          "remainingProof": "Verify deployed scheduler and dashboard under ordinary production load and natural timeouts, directly identified canonical package scopes and separately counted unresolved identity, and durable historical checkpoint progression and wrap. Repeated same-provider recent failures before retry ownership may still starve later recent candidates; this historical proof does not establish recent-lane fairness. No full production acceptance from bounded synthetic output or CI."
         }
       ]
     },
