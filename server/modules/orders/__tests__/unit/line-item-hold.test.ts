@@ -1,3 +1,4 @@
+import { lineEligible } from "../../domain/warehouse-holds";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -5,10 +6,7 @@ import { pickingReadinessBlockers, type WmsPickingProgressLine } from "@shared/w
 
 const ROUTES_SRC = readFileSync(resolve(__dirname, "../../interfaces/http/picking.routes.ts"), "utf8");
 const STORAGE_SRC = readFileSync(resolve(__dirname, "../../infrastructure/orders.storage.ts"), "utf8");
-const ORDER_ITEM_COMMANDS_SRC = readFileSync(
-  resolve(__dirname, "../../../wms/application/order-item-commands.ts"),
-  "utf8",
-);
+const COMMAND_SRC = readFileSync(resolve(__dirname, "../../application/warehouse-holds.service.ts"), "utf8");
 const SPLIT_SRC = readFileSync(resolve(__dirname, "../../../wms/application/line-item-hold.ts"), "utf8");
 const omsDir = resolve(__dirname, "../../../oms");
 const shipStationSubDir = resolve(omsDir, "shipstation");
@@ -34,26 +32,22 @@ describe("line-item hold (P1)", () => {
   it("exposes per-line hold + release endpoints gated by the orders:hold permission", () => {
     expect(ROUTES_SRC).toMatch(/\/api\/orders\/:id\/items\/:itemId\/hold/);
     expect(ROUTES_SRC).toMatch(/\/api\/orders\/:id\/items\/:itemId\/release-hold/);
-    // Both endpoints must carry the orders:hold gate so pickers (whose role
-    // lacks it) cannot hold or release lines.
     const gates = ROUTES_SRC.match(/requirePermission\("orders",\s*"hold"\)/g) ?? [];
     expect(gates.length).toBeGreaterThanOrEqual(2);
   });
 
   it("refuses to hold a line that has already started picking or fulfillment", () => {
-    expect(ROUTES_SRC).toMatch(/item\.status !== "pending"/);
-    expect(ROUTES_SRC).toMatch(/pickedQuantity \?\? 0\) > 0/);
-    expect(ROUTES_SRC).toMatch(/fulfilledQuantity \?\? 0\) > 0/);
+    const item = { status:"pending", picked:0, fulfilled:0, quantity:1, held:false, packageCount:1, protectedPackage:false };
+    expect(lineEligible(item)).toBe(true);
+    for (const change of [{status:"completed"},{picked:1},{fulfilled:1},{quantity:0},{held:true},{packageCount:2},{protectedPackage:true}]) {
+      expect(lineEligible({...item,...change})).toBe(false);
+    }
   });
 
-  it("delegates hold state changes to the WMS-owned order-item command", () => {
-    expect(STORAGE_SRC).toMatch(/holdOrderItem\(itemId: number, reason: string\)/);
-    expect(STORAGE_SRC).toMatch(/setWmsOrderItemHoldState\(db, \{[\s\S]*onHold: true/);
-    expect(STORAGE_SRC).toMatch(/releaseOrderItem\(itemId: number\)/);
-    expect(STORAGE_SRC).toMatch(/setWmsOrderItemHoldState\(db, \{[\s\S]*onHold: false/);
-    expect(ORDER_ITEM_COMMANDS_SRC).toMatch(
-      /\.set\(\{ onHold: args\.onHold, holdReason: reason \}\)/,
-    );
+  it("uses the transactional split and release commands without a direct storage fallback", () => {
+    expect(STORAGE_SRC).not.toMatch(/holdOrderItem\(|releaseOrderItem\(/);
+    expect(COMMAND_SRC).toContain("await holdLineItemWithSplit(tx,");
+    expect(COMMAND_SRC).toContain("await releaseLineHoldInTransaction(tx,");
   });
 
   it("returns the per-line hold state to the order API so the UI can render it", () => {
@@ -74,20 +68,21 @@ describe("line-item hold (P2a — held line does not ship)", () => {
   it("hold splits the line into its OWN held shipment and moves the item, in one transaction", () => {
     expect(SPLIT_SRC).toMatch(/db\.transaction/);
     expect(SPLIT_SRC).toMatch(/INSERT INTO\s+wms\.outbound_shipments[\s\S]*held, held_at, on_hold_reason/);
-    expect(SPLIT_SRC).toMatch(/true, \$\{args\.now\}/);
+    expect(SPLIT_SRC).toMatch(/true, \$\{args\.now\.toISOString\(\)\}/);
     expect(SPLIT_SRC).toMatch(/UPDATE wms\.outbound_shipment_items SET shipment_id = \$\{heldShipmentId\}/);
   });
 
   it("hold re-pushes the main shipment (without the held line) only if it was already in ShipStation", () => {
-    expect(ROUTES_SRC).toMatch(/holdLineItemWithSplit/);
-    expect(ROUTES_SRC).toMatch(/split\.mainShipmentPushed && split\.mainStillHasItems/);
-    expect(ROUTES_SRC).toMatch(/enqueueShipStationShipmentPushRetry\(db, split\.mainShipmentId/);
+    expect(SPLIT_SRC).toContain('else if (mainShipmentPushed)');
+    expect(SPLIT_SRC).toContain('providerSyncStatus = "queued_repush"');
+    expect(COMMAND_SRC).toContain('split.providerSyncStatus === "queued_repush"');
+    expect(COMMAND_SRC).toContain('shipmentId: split.mainShipmentId');
   });
 
   it("release un-holds the shipment so the line ships on its own", () => {
     expect(SPLIT_SRC).toMatch(/releaseLineItemFromHold/);
     expect(SPLIT_SRC).toMatch(/SET held = false, held_at = NULL/);
-    expect(ROUTES_SRC).toMatch(/enqueueShipStationShipmentPushRetry\(db, released\.heldShipmentId/);
+    expect(COMMAND_SRC).toContain('shipmentId: released.heldShipmentId');
   });
 });
 

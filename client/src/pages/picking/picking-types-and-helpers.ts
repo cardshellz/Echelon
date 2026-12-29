@@ -1,3 +1,4 @@
+import { isScannablePickItem } from "@/lib/picking-scan";
 import type { FoundOnShelfObservation } from "@shared/types/picking-command";
 import { getPendingPickingCommand, reconcileLegacyPickingCommand, sendPickingCommand, PickingCommandRejectedError, type StoredPickingCommand } from "@/lib/picking-command";
 import { pickingSourcePlanSchema, type PickingSourcePlan } from "@shared/picking-source-plan";
@@ -324,26 +325,6 @@ export async function retryRetainedUnpick(itemId: number, commandId: string, pic
     undefined, undefined, undefined, pickerId);
 }
 
-export async function holdOrder(orderId: number): Promise<Order> {
-  const res = await fetch(`/api/orders/${orderId}/hold`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    credentials: "include",
-  });
-  if (!res.ok) throw new Error("Failed to hold order");
-  return res.json();
-}
-
-export async function releaseHoldOrder(orderId: number): Promise<Order> {
-  const res = await fetch(`/api/orders/${orderId}/release-hold`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    credentials: "include",
-  });
-  if (!res.ok) throw new Error("Failed to remove hold");
-  return res.json();
-}
-
 export async function setOrderPriority(orderId: number, priority: number | "reset"): Promise<Order> {
   const res = await fetch(`/api/orders/${orderId}/priority`, {
     method: "POST",
@@ -607,8 +588,9 @@ export function hasHeldLine(work: { items?: PickItem[] } | null | undefined): bo
 }
 
 /** Manual holds and order edit locks are separate actions, but both block picking. */
-export function isPickerOrderBlocked(order: { onHold?: boolean; orderEditLocked?: boolean }): boolean {
-  return order.onHold === true || order.orderEditLocked === true;
+export function isPickerOrderBlocked(order: { onHold?: boolean; orderEditLocked?: boolean; items?: PickItem[] }): boolean {
+  return order.onHold === true || order.orderEditLocked === true ||
+    (hasHeldLine(order) && !order.items?.some(isScannablePickItem));
 }
 
 export function getOrderPickProgress(items: PickItem[]) {
@@ -645,7 +627,7 @@ export function formatOrderDate(dateInput: string | Date | undefined | null): st
 }
 
 export function mapPickerOrder(order: OrderWithItems): SingleOrder {
-  return {
+  const mapped: SingleOrder = {
     id: String(order.id),
     orderNumber: order.orderNumber,
     customer: order.customerName,
@@ -702,6 +684,12 @@ export function mapPickerOrder(order: OrderWithItems): SingleOrder {
         .filter((item) => item.qty > 0 || item.status === "short"),
     ),
   };
+  // The released line can be pending after the other lines reached ready_to_ship.
+  // claimWmsOrderForPickerInWms accepts this status when work resumes.
+  if (order.warehouseStatus === "ready_to_ship" && mapped.items.some(isScannablePickItem)) {
+    return { ...mapped, status: "ready" };
+  }
+  return mapped;
 }
 
 export function groupMappedPickerOrders(allOrdersMapped: SingleOrder[]): SingleOrder[] {
@@ -747,6 +735,7 @@ export function groupMappedPickerOrders(allOrdersMapped: SingleOrder[]): SingleO
         items: sortPickItemsByWalkPath(allItems),
         combinedOrders: combinedOrdersList,
         isCombinedGroup: true,
+        onHold: groupOrders.some(o => o.onHold === true),
         orderEditLocked: groupOrders.some(o => o.orderEditLocked === true),
       });
     } else {
@@ -771,7 +760,7 @@ export function mergePickerSingleQueue(
 
   const merged = ordersFromApi.map((apiOrder) => {
     const localOrder = localOrdersById.get(apiOrder.id);
-    if (apiOrder.status === "completed") {
+    if (apiOrder.status === "completed" || (localOrder?.status === "completed" && hasHeldLine(localOrder) && apiOrder.items.some(isScannablePickItem))) {
       return apiOrder;
     }
     if (!localOrder) {
@@ -909,7 +898,8 @@ export function mapExceptionOrdersToSingleOrders(exceptionOrders: OrderWithItems
     age: getOrderAge(order.orderPlacedAt || order.shopifyCreatedAt || order.createdAt),
     status: "ready" as const,
     assignee: order.assignedPickerId,
-    onHold: false,
+    onHold: order.onHold === 1,
+    orderEditLocked: order.orderEditLocked === true || order.orderEditOperationId != null,
     pickerName: order.pickerName || null,
     completedAt: order.completedAt ? String(order.completedAt) : null,
     items: order.items.map((item): PickItem => {
@@ -939,12 +929,12 @@ export function mapExceptionOrdersToSingleOrders(exceptionOrders: OrderWithItems
 
 export function findNextPendingItemIndex(items: PickItem[], currentItemIndex: number): number {
   for (let i = currentItemIndex + 1; i < items.length; i++) {
-    if (items[i].status === "pending" || items[i].status === "in_progress") {
+    if (isScannablePickItem(items[i])) {
       return i;
     }
   }
   for (let i = 0; i < currentItemIndex; i++) {
-    if (items[i].status === "pending" || items[i].status === "in_progress") {
+    if (isScannablePickItem(items[i])) {
       return i;
     }
   }

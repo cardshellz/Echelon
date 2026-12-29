@@ -11,7 +11,6 @@ import {
   MoreVertical,
   Package,
   Pause,
-  Play,
   Plus,
   RotateCcw,
   Scan,
@@ -82,13 +81,6 @@ export interface PickingActiveItemViewProps {
   checkReplenGuidance: (item: PickItem, listIndex: number | null) => void;
   replenGuidanceLoading: boolean;
   canManageHolds: boolean;
-  releaseLineHoldMutation: {
-    mutate: (vars: { wmsOrderId: number; itemId: number }) => void;
-    isPending: boolean;
-  };
-  holdLineItemMutation: {
-    isPending: boolean;
-  };
   openHoldLine: (item: PickItem | null | undefined) => void;
   handleScanKeyDown: (e: React.KeyboardEvent<HTMLInputElement>) => void;
   debugLog: string[];
@@ -145,8 +137,6 @@ export function PickingActiveItemView({
   checkReplenGuidance,
   replenGuidanceLoading,
   canManageHolds,
-  releaseLineHoldMutation,
-  holdLineItemMutation,
   openHoldLine,
   handleScanKeyDown,
   debugLog,
@@ -502,6 +492,7 @@ export function PickingActiveItemView({
                             : setMultiQtyOpen(true)
                           : confirmPick(1, "manual")
                       }
+                      disabled={currentItem.onHold}
                       data-testid="button-manual-confirm"
                     >
                       <CheckCircle2 className="h-5 w-5 mr-2" />
@@ -511,37 +502,19 @@ export function PickingActiveItemView({
                       variant="outline"
                       className="h-14 min-h-[44px] text-base font-medium text-amber-600 border-amber-300 hover:bg-amber-50"
                       onClick={() => currentItem && checkReplenGuidance(currentItem, null)}
-                      disabled={replenGuidanceLoading}
+                      disabled={currentItem.onHold || replenGuidanceLoading}
                       data-testid="button-short-pick"
                     >
                       <AlertTriangle className="h-5 w-5 mr-2" />
                       Short Pick
                     </Button>
                   </div>
-                  {/* Hold this line and keep picking the rest of the order, or release it. */}
-                  {canManageHolds && (currentItem.onHold ? (
-                    <Button
-                      variant="outline"
-                      className="w-full mt-3 h-12 min-h-[44px] text-base font-medium text-emerald-700 border-emerald-300 hover:bg-emerald-50"
-                      onClick={() => releaseLineHoldMutation.mutate({ wmsOrderId: currentItem.wmsOrderId, itemId: currentItem.id })}
-                      disabled={releaseLineHoldMutation.isPending}
-                      data-testid="button-release-line"
-                    >
-                      <Play className="h-5 w-5 mr-2" />
-                      Remove hold
+                  {canManageHolds && (
+                    <Button variant="outline" onClick={()=>openHoldLine(currentItem)}
+                      disabled={!currentItem.onHold && currentItem.picked > 0} data-testid="button-hold-line">
+                      {currentItem.onHold ? "Review line hold" : "Report a problem"}
                     </Button>
-                  ) : (
-                    <Button
-                      variant="outline"
-                      className="w-full mt-3 h-12 min-h-[44px] text-base font-medium text-slate-700 border-slate-300 hover:bg-slate-50"
-                      onClick={() => openHoldLine(currentItem)}
-                      disabled={holdLineItemMutation.isPending || currentItem.picked > 0}
-                      data-testid="button-hold-line"
-                    >
-                      <Pause className="h-5 w-5 mr-2" />
-                      Hold line
-                    </Button>
-                  ))}
+                  )}
                 </div>
               </CardContent>
             </Card>
@@ -656,7 +629,7 @@ export function PickingActiveItemView({
                             )}
                             data-testid={`qty-badge-${item.id}`}
                           >
-                            {item.picked}/{item.qty}
+                            {item.onHold ? "Held" : item.picked + "/" + item.qty}
                           </button>
                         </div>
                         <div className="text-[10px] md:text-xs font-mono font-semibold text-slate-500 truncate">{item.sku}</div>
@@ -674,7 +647,7 @@ export function PickingActiveItemView({
                               variant="outline"
                               className="h-9 w-9 md:h-11 md:w-11 border-blue-400 text-blue-600 flex-shrink-0"
                               onClick={() => handleListItemManualPickOne(idx)}
-                              disabled={item.picked >= item.qty}
+                              disabled={item.onHold || item.picked >= item.qty}
                               data-testid={`button-plus-${item.id}`}
                             >
                               <Plus className="h-4 w-4 md:h-5 md:w-5" />
@@ -683,6 +656,7 @@ export function PickingActiveItemView({
                             <Button
                               size="icon"
                               className="h-9 w-9 md:h-11 md:w-11 bg-emerald-500 text-white flex-shrink-0"
+                              disabled={item.onHold}
                               onClick={() => handleListItemPick(idx)}
                               data-testid={`button-pick-${item.id}`}
                             >
@@ -704,32 +678,19 @@ export function PickingActiveItemView({
                               <DropdownMenuContent align="end">
                                 <DropdownMenuItem
                                   className="text-amber-700 focus:text-amber-800"
-                                  disabled={replenGuidanceLoading}
+                                  disabled={item.onHold || replenGuidanceLoading}
                                   onClick={() => handleListItemShort(idx)}
                                   data-testid={`menu-short-${item.id}`}
                                 >
                                   <AlertTriangle className="h-4 w-4 mr-2" />
                                   Short pick
                                 </DropdownMenuItem>
-                                {canManageHolds && (item.onHold ? (
-                                  <DropdownMenuItem
-                                    disabled={releaseLineHoldMutation.isPending}
-                                    onClick={() => releaseLineHoldMutation.mutate({ wmsOrderId: item.wmsOrderId, itemId: item.id })}
-                                    data-testid={`menu-release-${item.id}`}
-                                  >
-                                    <Play className="h-4 w-4 mr-2" />
-                                    Remove hold
+                                {canManageHolds && (
+                                  <DropdownMenuItem disabled={!item.onHold && item.picked > 0}
+                                    onSelect={() => openHoldLine(item)} data-testid={`menu-hold-${item.id}`}>
+                                    <Pause /> {item.onHold ? "Review line hold" : "Report a problem"}
                                   </DropdownMenuItem>
-                                ) : (
-                                  <DropdownMenuItem
-                                    disabled={item.picked > 0 || holdLineItemMutation.isPending}
-                                    onClick={() => openHoldLine(item)}
-                                    data-testid={`menu-hold-${item.id}`}
-                                  >
-                                    <Pause className="h-4 w-4 mr-2" />
-                                    Hold line
-                                  </DropdownMenuItem>
-                                ))}
+                                )}
                                 <DropdownMenuItem
                                   disabled={item.picked <= 0}
                                   onClick={() => handleListItemDecrement(idx)}
@@ -790,7 +751,7 @@ export function PickingActiveItemView({
           </ScrollArea>
 
           {/* Check if all done */}
-          {activeWork && activeWork.items.every(i => i.status === "completed" || i.status === "short") && (
+          {activeWork && activeWork.items.some(i => !i.onHold) && activeWork.items.every(i => i.onHold || i.status === "completed" || i.status === "short") && (
             <div className="pt-3">
               <Button
                 className="w-full h-14 bg-emerald-600 hover:bg-emerald-700 text-lg"
