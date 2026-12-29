@@ -105,6 +105,7 @@ function shippedChannelShipmentsCte(
   minAgeMinutes: number,
   provider?: "shopify" | "ebay",
   minAgeDays?: number,
+  page?: { afterId: number; throughId: number; pageSize: number },
 ) {
   const windowPredicate = windowDays === null
     ? sql``
@@ -120,13 +121,16 @@ function shippedChannelShipmentsCte(
   // legacy/replacement/allocation lineage must not be re-scanned from the
   // entire physical item ledger for each eligible line or success event.
   return sql`
-    WITH scoped_shipments AS MATERIALIZED (
+    WITH ${page ? sql`shipment_page AS MATERIALIZED (
+      SELECT id FROM wms.outbound_shipments WHERE id > ${page.afterId} AND id <= ${page.throughId} ORDER BY id LIMIT ${page.pageSize}
+    ),` : sql``} scoped_shipments AS MATERIALIZED (
       SELECT os.id AS shipment_id, os.order_id AS wms_order_id, oo.id AS oms_order_id,
         wo.order_number, c.provider, oo.status AS oms_status, os.shipped_at,
         NULLIF(os.tracking_number, '') AS tracking_number,
         NULLIF(os.carrier, '') AS carrier,
         NULLIF(os.shopify_fulfillment_id, '') AS shopify_fulfillment_id
       FROM wms.outbound_shipments os
+      ${page ? sql`JOIN shipment_page page_scope ON page_scope.id = os.id` : sql``}
       JOIN wms.orders wo ON wo.id = os.order_id
       JOIN oms.oms_orders oo ON ${wmsOmsOrderLinkSql(sql`oo.id`, {
         source: sql`wo.source`,
@@ -626,22 +630,7 @@ export async function getBoundedCanonicalWritebackHealth(
     tx => getCanonicalWritebackHealth(tx, options), alreadyReadOnly);
 }
 
-export async function findChannelWritebackCandidates(
-  db: any,
-  options: ChannelWritebackCandidateOptions = {},
-): Promise<ChannelWritebackException[]> {
-  const minAgeMinutes = positiveBound(options.minAgeMinutes, 60, 7 * 24 * 60);
-  const maxAgeDays = options.maxAgeDays === null
-    ? null
-    : normalizedWindowDays(options.maxAgeDays);
-  const limit = normalizedLimit(options.limit);
-  const cte = shippedChannelShipmentsCte(maxAgeDays, minAgeMinutes, options.provider, options.minAgeDays);
-  const retryStatePredicate = options.excludeRetryStates
-    ? sql` AND pending_retry = false AND dead_retry = false`
-    : options.excludePendingRetries ? sql` AND pending_retry = false` : sql``;
-
-  const result = await db.execute(sql`
-    ${cte}
+const writebackCandidateProjection = sql`
     SELECT
       shipment_id,
       wms_order_id,
@@ -664,6 +653,119 @@ export async function findChannelWritebackCandidates(
         WHEN oms_status = 'partially_shipped' THEN 'partial_order'
         ELSE 'missing'
       END AS state
+`;
+
+export interface HistoricalWritebackPage {
+  candidates: ChannelWritebackException[];
+  afterId: number;
+  throughId: number;
+  nextId: number;
+  nextThroughId: number;
+  scanned: number;
+  wrapped: boolean;
+}
+
+const HISTORICAL_PAGE_SIZE = 1000;
+
+/** Durable scan progress is independent per provider. The immutable shipment PK,
+ * rather than mutable shipped_at, bounds the *raw* page before expensive joins.
+ * A full traversal wraps; old failures and newly historical rows are revisited.
+ * The page cursor may advance only after the returned candidates were attempted.
+ */
+export async function findBoundedHistoricalWritebackPage(
+  db: any,
+  options: { provider: "shopify" | "ebay"; afterId: number; throughId?: number; minAgeDays: number; limit: number },
+): Promise<HistoricalWritebackPage> {
+  if (!Number.isSafeInteger(options.afterId) || options.afterId < 0) throw new Error("Invalid historical writeback cursor");
+  const limit = normalizedLimit(options.limit);
+  return withWritebackDeadline(db, "15s", "candidates", options.provider, true, async tx => {
+    // Freeze a cycle ceiling so continual new shipments cannot prevent wrap.
+    const priorThroughId = options.throughId ?? 0;
+    const throughId = priorThroughId || Number(rows(await tx.execute(sql`
+      SELECT COALESCE(MAX(id), 0)::int AS through_id FROM wms.outbound_shipments
+    `))[0]?.through_id ?? 0);
+    if (!Number.isSafeInteger(throughId) || throughId < options.afterId) throw new Error("Invalid historical writeback cycle ceiling");
+    const cte = shippedChannelShipmentsCte(null, 60, options.provider, options.minAgeDays, { afterId: options.afterId, throughId, pageSize: HISTORICAL_PAGE_SIZE });
+    const payload = rows(await tx.execute(sql`
+      ${cte},
+      page_candidates AS (
+        ${writebackCandidateProjection}
+        FROM shipped_channel_shipments
+        WHERE ${missingPredicate()} AND pending_retry = false
+        ORDER BY shipment_id LIMIT ${limit + 1}
+      )
+      SELECT (SELECT COUNT(*)::int FROM shipment_page) AS scanned,
+        (SELECT MAX(id)::int FROM shipment_page) AS last_id,
+        COALESCE((SELECT jsonb_agg(page_candidates ORDER BY shipment_id) FROM page_candidates), '[]'::jsonb) AS candidates
+    `))[0];
+    if (!payload || !Array.isArray(payload.candidates) || !Number.isSafeInteger(Number(payload.scanned))) {
+      throw new Error("Historical writeback page returned incomplete evidence");
+    }
+    const scanned = Number(payload.scanned);
+    const candidates = payload.candidates.slice(0, limit) as ChannelWritebackException[];
+    // If the repair cap cuts the page short, don't advance beyond the last
+    // returned missing candidate; its unattempted siblings remain in range.
+    const truncated = payload.candidates.length > limit;
+    const wrapped = !truncated && (scanned < HISTORICAL_PAGE_SIZE || Number(payload.last_id) === throughId);
+    const nextId = truncated ? candidates[candidates.length - 1].shipment_id : wrapped ? 0 : Number(payload.last_id);
+    if (!Number.isSafeInteger(nextId) || nextId < 0 || (!wrapped && nextId <= options.afterId)) throw new Error("Historical writeback page did not advance");
+    return { candidates, afterId: options.afterId, throughId: priorThroughId, nextId, nextThroughId: wrapped ? 0 : throughId, scanned, wrapped };
+  });
+}
+
+/** Sweeper advisory lock serializes writers; compare-and-set also rejects stale
+ * completion if invocation bypassed its scheduler's lock. */
+export async function getHistoricalWritebackCursor(db: any, provider: "shopify" | "ebay"): Promise<{ afterId:number; throughId:number }> {
+  const row = rows(await db.execute(sql`SELECT after_shipment_id, through_shipment_id FROM oms.channel_writeback_scan_checkpoint WHERE provider = ${provider}`))[0];
+  const afterId = Number(row?.after_shipment_id ?? 0);
+  const throughId = Number(row?.through_shipment_id ?? 0);
+  if (!Number.isSafeInteger(afterId) || afterId < 0 || !Number.isSafeInteger(throughId) || throughId < afterId) throw new Error("Invalid historical writeback checkpoint");
+  return { afterId, throughId };
+}
+
+export async function advanceHistoricalWritebackCursor(db: any, provider: "shopify" | "ebay", page: HistoricalWritebackPage): Promise<void> {
+  const updated = page.afterId === 0 ? rows(await db.execute(sql`
+    INSERT INTO oms.channel_writeback_scan_checkpoint(provider, after_shipment_id, through_shipment_id)
+      VALUES (${provider}, ${page.nextId}, ${page.nextThroughId})
+    ON CONFLICT (provider) DO UPDATE
+      SET after_shipment_id = EXCLUDED.after_shipment_id, through_shipment_id = EXCLUDED.through_shipment_id, updated_at = NOW()
+      WHERE oms.channel_writeback_scan_checkpoint.after_shipment_id = ${page.afterId}
+        AND oms.channel_writeback_scan_checkpoint.through_shipment_id = ${page.throughId}
+    RETURNING provider
+  `)) : [];
+  // Noninitial advance must update existing row, not insert an orphan checkpoint.
+  if (page.afterId !== 0) {
+    const existing = rows(await db.execute(sql`
+      UPDATE oms.channel_writeback_scan_checkpoint
+      SET after_shipment_id = ${page.nextId}, through_shipment_id = ${page.nextThroughId}, updated_at = NOW()
+      WHERE provider = ${provider} AND after_shipment_id = ${page.afterId} AND through_shipment_id = ${page.throughId}
+      RETURNING provider
+    `));
+    if (existing.length !== 1) throw new Error("Historical writeback checkpoint changed before completion");
+  } else if (updated.length !== 1) throw new Error("Historical writeback checkpoint changed before completion");
+  logger.info("oms.channel_writeback_history_progress", {
+    provider, scanned: page.scanned, attempted: page.candidates.length,
+    after_id: page.afterId, next_id: page.nextId, through_id: page.nextThroughId, wrapped: page.wrapped,
+  });
+}
+
+export async function findChannelWritebackCandidates(
+  db: any,
+  options: ChannelWritebackCandidateOptions = {},
+): Promise<ChannelWritebackException[]> {
+  const minAgeMinutes = positiveBound(options.minAgeMinutes, 60, 7 * 24 * 60);
+  const maxAgeDays = options.maxAgeDays === null
+    ? null
+    : normalizedWindowDays(options.maxAgeDays);
+  const limit = normalizedLimit(options.limit);
+  const cte = shippedChannelShipmentsCte(maxAgeDays, minAgeMinutes, options.provider, options.minAgeDays);
+  const retryStatePredicate = options.excludeRetryStates
+    ? sql` AND pending_retry = false AND dead_retry = false`
+    : options.excludePendingRetries ? sql` AND pending_retry = false` : sql``;
+
+  const result = await db.execute(sql`
+    ${cte}
+    ${writebackCandidateProjection}
     FROM shipped_channel_shipments
     WHERE ${missingPredicate()}${retryStatePredicate}
     ORDER BY shipped_at ASC, shipment_id ASC

@@ -36,7 +36,8 @@ import {
 import { createFulfillmentPushService } from "../../../oms/application/fulfillment-push.service";
 import { createShopifyLabelLifecycleRepository } from "../../../oms/infrastructure/shopify-label-lifecycle.repository";
 import { createShopifyLabelLifecycleService } from "../../../oms/application/shopify-label-lifecycle.service";
-import { findChannelWritebackCandidates, findBoundedChannelWritebackCandidates, getBoundedChannelWritebackHealth, getBoundedCanonicalWritebackHealth } from "../../../oms/application/channel-writeback.service";
+import { findChannelWritebackCandidates, findBoundedChannelWritebackCandidates, getBoundedChannelWritebackHealth, getBoundedCanonicalWritebackHealth, findBoundedHistoricalWritebackPage, getHistoricalWritebackCursor } from "../../../oms/application/channel-writeback.service";
+import { runFulfillmentSweep } from "../../../oms/application/fulfillment-sweeper.scheduler";
 import { sql } from "drizzle-orm";
 import { currentPushedShipmentItemQuantitySql } from "../../../oms/infrastructure/channel-fulfillment-package-coverage.sql";
 import { createChannelFulfillmentProjector } from "../../../oms/infrastructure/channel-fulfillment-projection.repository";
@@ -7389,6 +7390,14 @@ describeWithDisposableDb("Package allocation ledger PostgreSQL guarantees", () =
     const historical = await findBoundedChannelWritebackCandidates(getTestDb(), {maxAgeDays:null,minAgeDays:30,limit:100,excludePendingRetries:true});
     expect(historical).toHaveLength(100);
     expect(historical.every(row=>!row.pending_retry && new Date(row.shipped_at!).getTime() < Date.now()-30*86400_000)).toBe(true);
+    const startedPage = performance.now();
+    const page = await findBoundedHistoricalWritebackPage(getTestDb(), {afterId:0, provider:"shopify",minAgeDays:30,limit:50});
+    expect(page.scanned).toBe(1000);
+    expect(page.candidates).toHaveLength(50);
+    expect(page.nextId).toBe(page.candidates[49].shipment_id);
+    expect(page.wrapped).toBe(false);
+    console.info("historical bounded page elapsed_ms",Math.round(performance.now()-startedPage));
+
     // Half the physical receipts are not represented in the legacy window.
     // Event-level success alone cannot settle a canonical physical item.
     await pool.query("UPDATE wms.physical_shipments SET ship_date=now()-interval '2 hours' WHERE id>10000; ANALYZE wms.physical_shipments");
@@ -7450,6 +7459,69 @@ describeWithDisposableDb("Package allocation ledger PostgreSQL guarantees", () =
     expect(await getBoundedCanonicalWritebackHealth(getTestDb(), {windowDays:14}))
       .toMatchObject({scope:"directly_identified_canonical_only", unresolvedIdentityItems:1, scopes:12,complete:12,unconfirmed:0,exceptions:[]});
   });
+
+
+
+  it("rolls back the additive writeback checkpoint migration without changing legacy shipment writes", async () => {
+    const client = await pool.connect();
+    try {
+      await client.query("INSERT INTO oms.channel_writeback_scan_checkpoint(provider,after_shipment_id,through_shipment_id) VALUES('shopify',7,10)");
+      await client.query("BEGIN");
+      await client.query("DROP TABLE oms.channel_writeback_scan_checkpoint");
+      await client.query(readFileSync(resolve(process.cwd(),"migrations/900000098000022870001_channel_writeback_scan_checkpoint.sql"),"utf8"));
+      // Old app writes do not require a checkpoint row.
+      await client.query("INSERT INTO wms.outbound_shipments(status) VALUES('queued')");
+      expect((await client.query("SELECT COUNT(*)::int AS count FROM oms.channel_writeback_scan_checkpoint")).rows).toEqual([{count:0}]);
+      await client.query("ROLLBACK");
+      expect((await client.query("SELECT after_shipment_id,through_shipment_id FROM oms.channel_writeback_scan_checkpoint WHERE provider='shopify'")).rows)
+        .toEqual([{after_shipment_id:7,through_shipment_id:10}]);
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+    }
+  });
+
+  it("advances historical provider checkpoints over failed oldest debt and revisits after wrap without duplicate success", async () => {
+    await pool.query("DELETE FROM oms.channel_writeback_scan_checkpoint");
+    await seedWritebackWorkload(pool, 252, "shopify", false);
+    await pool.query("UPDATE wms.outbound_shipments SET shipped_at=now()-interval '40 days' WHERE id>10000");
+    const attempts:number[]=[];
+    const successes:number[]=[];
+    const firstStarted=performance.now();
+    let firstHandoffMs:number | undefined;
+    const fakeAuthority = {ensureLegacyShipment: async (id:number) => {
+      if(firstHandoffMs===undefined) firstHandoffMs=performance.now()-firstStarted;
+      attempts.push(id);
+      if (id<=10250) throw new Error("synthetic pre-materialization failure");
+      // An exact terminal provider receipt would be committed by the real
+      // authority. This synthetic adapter records equivalent event evidence;
+      // no external provider is called.
+      successes.push(id);
+      const provider=id===10252?"ebay":"shopify";
+      await pool.query(`
+        INSERT INTO oms.channel_fulfillment_pushes(id,oms_order_id,physical_shipment_id,channel_provider,channel_fulfillment_scope_key,command_key,request_hash,tracking_number,carrier,push_status) OVERRIDING SYSTEM VALUE
+        VALUES($1::bigint,$1::bigint,$1::bigint,$2,'synthetic','cursor-'||$1::bigint::text,repeat('a',64),'synthetic','test','success')
+      `,[id,provider]);
+      await pool.query("INSERT INTO oms.channel_fulfillment_push_items(channel_fulfillment_push_id,physical_shipment_item_id,oms_order_line_id,quantity_pushed) VALUES($1,$1,$1,1)",[id]);
+      return {materialized:{channelCommands:[{pushStatus:"success"}]},dispatch:{succeeded:0,ignored:0}};
+    }};
+    await runFulfillmentSweep(getTestDb(),fakeAuthority as any);
+    console.info("historical first sweep elapsed_ms", Math.round(performance.now()-firstStarted), "first_handoff_ms", Math.round(firstHandoffMs!));
+    expect(attempts).toHaveLength(251);
+    expect(successes).toEqual([10252]);
+    expect(await getHistoricalWritebackCursor(getTestDb(),"shopify")).toEqual({afterId:10250,throughId:10252});
+    expect(await getHistoricalWritebackCursor(getTestDb(),"ebay")).toEqual({afterId:0,throughId:0});
+    // Continuous arrivals cannot move this cycle ceiling.
+    await pool.query("INSERT INTO wms.outbound_shipments(id,status) OVERRIDING SYSTEM VALUE VALUES(10253,'queued')");
+    await runFulfillmentSweep(getTestDb(),fakeAuthority as any);
+    expect(successes).toEqual([10252,10251]);
+    expect(await getHistoricalWritebackCursor(getTestDb(),"shopify")).toEqual({afterId:0,throughId:0});
+    await runFulfillmentSweep(getTestDb(),fakeAuthority as any);
+    expect(attempts.filter(id=>id===10001)).toHaveLength(2);
+    expect(successes).toEqual([10252,10251]);
+    expect(await getHistoricalWritebackCursor(getTestDb(),"shopify")).toEqual({afterId:0,throughId:0});
+    await pool.query("DELETE FROM oms.channel_writeback_scan_checkpoint");
+  }, 30_000);
 
   it("rolls back the observer savepoint on a real PostgreSQL statement timeout", async () => {
     await getTestDb().transaction(async (tx) => {

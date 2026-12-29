@@ -16,6 +16,10 @@ import type { ChannelFulfillmentAuthorityService } from "./channel-fulfillment-a
 import type { ShipStationPhysicalRecoveryService } from "./shipstation-physical-recovery.service";
 import {
   findBoundedChannelWritebackCandidates,
+  findBoundedHistoricalWritebackPage,
+  getHistoricalWritebackCursor,
+  advanceHistoricalWritebackCursor,
+  type ChannelWritebackException,
   findDropshipWritebackCandidates,
 } from "./channel-writeback.service";
 import { resolveRecoveredShipNotifyNoMatchExceptions } from "./ship-notify-reconciliation.service";
@@ -539,49 +543,13 @@ export async function runFulfillmentSweep(
     // other lane.
     const unavailable: string[] = [];
     const providers = ["shopify", "ebay"] as const;
-    const recentCandidates: Awaited<ReturnType<typeof findBoundedChannelWritebackCandidates>> = [];
-    const historicalCandidates: typeof recentCandidates = [];
-    for (const provider of providers) {
-      recentCandidates.push(...await findBoundedChannelWritebackCandidates(dbArg, {
-        minAgeMinutes: 60,
-        maxAgeDays: OUTBOUND_RECENT_WINDOW_DAYS,
-        limit: OUTBOUND_RECENT_SWEEP_LIMIT / providers.length,
-        excludePendingRetries: true,
-        provider,
-      }).catch(() => { unavailable.push("recent:" + provider); return []; }));
-    }
-    for (const provider of providers) {
-      historicalCandidates.push(...await findBoundedChannelWritebackCandidates(dbArg, {
-        minAgeMinutes: 60,
-        maxAgeDays: null,
-        minAgeDays: OUTBOUND_RECENT_WINDOW_DAYS,
-        limit: Math.floor((OUTBOUND_SWEEP_LIMIT - recentCandidates.length) / providers.length),
-        excludePendingRetries: true,
-        provider,
-      }).catch(() => { unavailable.push("historical:" + provider); return []; }));
-    }
-    const candidates = Array.from(
-      new Map(
-        [...recentCandidates, ...historicalCandidates].map((candidate) => [
-          candidate.shipment_id,
-          candidate,
-        ]),
-      ).values(),
-    );
-
-    if (candidates.length === 0) {
-      if (unavailable.length > 0) throw new WritebackCandidateScanUnavailable(unavailable);
-      logger.info("oms.fulfillment_sweeper_scheduler", { message: `${LOG_PREFIX} No actionable channel writebacks in the sweep window (pending retries remain owned by their retry worker).` });
-      return;
-    }
-
     let processed = 0;
     let repushed = 0;
-    for (const row of candidates) {
-      if (row.pending_retry) {
-        continue;
-      }
-
+    let recentCount = 0;
+    const seen = new Set<number>();
+    const repair = async (row: ChannelWritebackException) => {
+      if (row.pending_retry || seen.has(row.shipment_id)) return;
+      seen.add(row.shipment_id);
       processed++;
       try {
         const result = await fulfillmentAuthority.ensureLegacyShipment(
@@ -614,9 +582,37 @@ export async function runFulfillmentSweep(
       } catch (err: any) {
         logger.error("oms.fulfillment_sweeper_scheduler", { message: `${LOG_PREFIX} Error materializing shipment ${row.shipment_id} for ${row.provider}: ${err.message}` });
       }
-    }
+    };
 
-    logger.info("oms.fulfillment_sweeper_scheduler", { message: `${LOG_PREFIX} ${unavailable.length ? "Partial" : "Complete"}. Processed: ${processed}/${candidates.length}, Repushed: ${repushed}` });
+    // Each recent lane begins repair immediately after its bounded scan.
+    // Historical pages never hold up the first recent handoff.
+    for (const provider of providers) {
+      const candidates = await findBoundedChannelWritebackCandidates(dbArg, {
+        minAgeMinutes: 60, maxAgeDays: OUTBOUND_RECENT_WINDOW_DAYS,
+        limit: OUTBOUND_RECENT_SWEEP_LIMIT / providers.length, excludePendingRetries: true, provider,
+      }).catch(() => { unavailable.push("recent:" + provider); return []; });
+      recentCount += candidates.length;
+      for (const row of candidates) await repair(row);
+    }
+    for (const provider of providers) {
+      // Read and advance only this provider's cursor. A failed scan leaves it
+      // unchanged; another provider still progresses.
+      const page = await (async () => {
+        const cursor = await getHistoricalWritebackCursor(dbArg, provider);
+        return findBoundedHistoricalWritebackPage(dbArg, {
+          provider, ...cursor, minAgeDays: OUTBOUND_RECENT_WINDOW_DAYS,
+          limit: Math.floor((OUTBOUND_SWEEP_LIMIT - recentCount) / providers.length),
+        });
+      })().catch(() => { unavailable.push("historical:" + provider); return null; });
+      if (!page) continue;
+      for (const row of page.candidates) await repair(row);
+      // Update after attempts, not after selecting or claiming completion.
+      // Failed candidates remain durable debt and are revisited after wrap.
+      await advanceHistoricalWritebackCursor(dbArg, provider, page).catch(() => {
+        unavailable.push("historical_checkpoint:" + provider);
+      });
+    }
+    logger.info("oms.fulfillment_sweeper_scheduler", { message: `${LOG_PREFIX} ${unavailable.length ? "Partial" : "Complete"}. Attempted: ${processed}, Repushed: ${repushed}` });
     if (unavailable.length > 0) throw new WritebackCandidateScanUnavailable(unavailable);
   } catch (err: any) {
     logger.error("oms.fulfillment_sweeper_scheduler", { message: `${LOG_PREFIX} Critical error during sweep: ${err.message}` });

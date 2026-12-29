@@ -858,9 +858,19 @@
               "kind": "unit",
               "file": "server/modules/oms/__tests__/unit/oms-ops-alert.service.test.ts",
               "caseName": "does not clear a prior canonical package alert during an unavailable observation"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/shipping/__tests__/integration/package-allocation-ledger.repository.integration.test.ts",
+              "caseName": "advances historical provider checkpoints over failed oldest debt and revisits after wrap without duplicate success"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/shipping/__tests__/integration/package-allocation-ledger.repository.integration.test.ts",
+              "caseName": "rolls back the additive writeback checkpoint migration without changing legacy shipment writes"
             }
           ],
-          "remainingProof": "Verify exact deployed scheduler and dashboard under ordinary production load and natural timeouts, including directly identified canonical-only package/order/provider scope results on existing dispatched parcels. Unresolved physical item identity is separately counted when provider eligibility cannot be established. Durable historical cursor progression remains separate; no full production acceptance from bounded synthetic output or CI."
+          "remainingProof": "Verify deployed scheduler and dashboard under ordinary production load and natural timeouts, directly identified canonical package scopes and separately counted unresolved identity, and durable historical checkpoint progression and wrap. No full production acceptance from bounded synthetic output or CI."
         }
       ]
     },
