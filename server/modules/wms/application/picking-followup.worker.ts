@@ -33,6 +33,7 @@ export function startPickingFollowupWorker(
     recoverInventoryTransfers(): Promise<void>;
     recoverInterwarehouseTransfers(): Promise<void>;
     recoverSupplierReturns(): Promise<void>;
+    reconcileConfirmedPicks(): Promise<void>;
   },
   options?: { operationTimeoutMs?: number },
 ): { stop(): void } {
@@ -49,6 +50,7 @@ export function startPickingFollowupWorker(
         "recoverInventoryTransfers",
         "recoverInterwarehouseTransfers",
         "recoverSupplierReturns",
+        "reconcileConfirmedPicks",
       ] as const) {
         try {
           await withOperationTimeout(service[operation](), operation, timeoutMs);

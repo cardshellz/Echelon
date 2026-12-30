@@ -23,7 +23,11 @@ export function PickCorrections({ userId, canPerform, canOverride = false }: {
   const available = corrections.filter(item => item.assignedPickerId === null || item.assignedPickerId === userId);
   const prompt = canPerform ? available.find(item => item.state === "confirmation_required") : undefined;
   const changed = (item: PickCorrection) => {
-    if (item.state === "resolved") setNotice(`Pick record corrected for ${item.orderNumber}, ${item.sku}. Finish any box or label changes in ShipStation. The original shipment was not resent.`);
+    if (item.state === "picking_required" && item.answer === "yes") {
+      setNotice(`Pick confirmed for ${item.orderNumber}, ${item.sku}. Inventory will reconcile in the background.`);
+    } else if (item.state === "resolved") {
+      setNotice(`Pick record corrected for ${item.orderNumber}, ${item.sku}. Finish any box or label changes in ShipStation. The original shipment was not resent.`);
+    }
   };
   if (query.isError) return <section className="border-b bg-amber-50 p-3" role="alert">
     Pick corrections could not be loaded. <Button variant="outline" onClick={() => void query.refetch()}>Retry</Button>
@@ -128,13 +132,17 @@ function CorrectionAction({ item, onChanged }: { item: PickCorrection; onChanged
       }
       const updated = pickCorrectionSchema.parse(result);
       pending.current = null;
+      const backgroundReconciliation = updated.state === "picking_required" && updated.answer === "yes";
+      await client.cancelQueries({ queryKey });
       client.setQueryData<PickCorrection[]>(queryKey, current => (current ?? []).flatMap(row =>
-        row.id !== updated.id ? [row] : updated.state === "resolved" ? [] : [updated]));
+        row.id !== updated.id ? [row] : updated.state === "resolved" || backgroundReconciliation ? [] : [updated]));
       onChanged(updated);
-      await Promise.all([
-        client.invalidateQueries({ queryKey: ["/api/picking/queue"] }),
-        client.invalidateQueries({ queryKey: ["picking-queue"] }),
-      ]);
+      if (!backgroundReconciliation) {
+        await Promise.all([
+          client.invalidateQueries({ queryKey: ["/api/picking/queue"] }),
+          client.invalidateQueries({ queryKey: ["picking-queue"] }),
+        ]);
+      }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Connection lost. Retry the same command.");
     } finally {
@@ -151,10 +159,6 @@ function CorrectionAction({ item, onChanged }: { item: PickCorrection; onChanged
         <Button className="h-12" disabled={busy || Boolean(pending.current && pending.current.body.answer !== "yes")} onClick={() => void submit("yes")}>Yes</Button>
         <Button className="h-12" variant="outline" disabled={busy || Boolean(pending.current && pending.current.body.answer !== "no")} onClick={() => void submit("no")}>No</Button>
       </div>
-    </>}
-    {item.state === "picking_required" && item.answer === "yes" && <>
-      <p className="text-sm">Your Yes is saved. The missing pick still needs to be recorded.</p>
-      <Button disabled={busy} onClick={() => void submit("yes")}>Retry recording confirmed pick</Button>
     </>}
     {item.state === "picking_required" && item.answer === "no" && <form className="space-y-3" onSubmit={event => { event.preventDefault(); void submit("pick"); }}>
       <p className="text-sm">Pick only these missing units from {item.location || "the recorded source bin"}. Leave the other order items alone.</p>
