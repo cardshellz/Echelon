@@ -123,6 +123,43 @@ async function resolveReplay(client: CanonicalClaimTransactionClient, request: C
   return command;
 }
 
+/**
+ * Read-only inventory-planning proof for the WMS exact retained-root split
+ * admission. A child receipt may predate physical materialization and retain a
+ * NULL physical pointer, but its immutable command/source identity, original
+ * pick movement receipt and zero-delta inventory journal must already exist.
+ * Never generate or replay a new child command from this evidence port.
+ */
+export async function assertCommittedPartitionSiblingDispatchPg(
+  client: CanonicalClaimTransactionClient,
+  request: CanonicalClaimDispatchSourceRequest,
+  physical: { physicalShipmentId: string; physicalShipmentItemId: string },
+  locked: boolean,
+): Promise<CanonicalClaimDispatchCommand> {
+  const committed = await resolveReplay(client, request, locked);
+  if (!committed) fail("WMS_DISPATCH_SPLIT_SIBLING_PENDING", "Retained root must wait for its exact split-child shipment receipt");
+  if (committed.physicalShipmentItemId !== null && (committed.physicalShipmentItemId !== physical.physicalShipmentItemId
+    || committed.physicalShipmentId !== physical.physicalShipmentId)) {
+    fail("WMS_DISPATCH_SPLIT_RECEIPT_CONFLICT", "Existing split-child receipt belongs to a different physical shipment");
+  }
+  const journals = (await client.query(`SELECT txn.id
+    FROM inventory.availability_claim_dispatch_receipts receipt
+    JOIN inventory.inventory_transactions txn ON txn.id=receipt.inventory_transaction_id
+    WHERE receipt.source_shipment_item_id=$1 AND receipt.outbound_shipment_id=$2
+      AND receipt.order_id=$3 AND receipt.order_item_id=$4 AND receipt.product_variant_id=$5 AND receipt.quantity=$6
+      AND txn.voided_at IS NULL AND txn.transaction_type='ship' AND txn.reference_type='availability_claim_dispatch'
+      AND txn.source_state='picked' AND txn.target_state='shipped' AND txn.variant_qty_delta=0 AND txn.reserved_qty_delta=0
+      AND txn.order_id=receipt.order_id AND txn.order_item_id=receipt.order_item_id
+      AND txn.product_variant_id=receipt.product_variant_id AND txn.from_location_id=receipt.warehouse_location_id
+      AND txn.shipment_id=receipt.outbound_shipment_id AND txn.shipment_item_id=receipt.source_shipment_item_id
+      AND (SELECT COALESCE(sum(movement.quantity),0) FROM inventory.availability_claim_dispatch_movements movement
+        WHERE movement.receipt_id=receipt.id)=receipt.quantity
+    LIMIT 2${locked ? " FOR SHARE OF txn" : ""}`,
+  [request.sourceShipmentItemId,request.outboundShipmentId,request.orderId,request.orderItemId,request.productVariantId,request.quantity])).rows;
+  if (journals.length !== 1) fail("WMS_DISPATCH_SPLIT_RECEIPT_CONFLICT", "Split-child receipt has no exact nonvoided zero-delta shipment journal and pick movement total");
+  return committed;
+}
+
 async function loadPickedOwnership(client: CanonicalClaimTransactionClient, request: CanonicalClaimDispatchSourceRequest, locked: boolean): Promise<unknown> {
   const claims = bounded((await client.query(`SELECT id::text, order_id AS "orderId", status
     FROM inventory.availability_claims WHERE order_id=$1 ORDER BY id LIMIT $2${locked ? " FOR UPDATE" : ""}`,

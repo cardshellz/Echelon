@@ -872,6 +872,10 @@ export function createShipStationNotifyWebhookDispatch(
       // target/variant publication lock. Its exhausted local attempts require
       // the durable carrier retry schedule, not permanent operator review.
       || sourceCode === "INVENTORY_PUBLICATION_TARGET_BUSY"
+      // Retained-root carrier possession can arrive before a previously split
+      // child commits its exact inventory receipt. This is a bounded durable
+      // retry of the original command, never an alternate inventory writer.
+      || sourceCode === "WMS_DISPATCH_SPLIT_SIBLING_PENDING"
       || retryableTransportCode
       || retryableHttpStatus
       || sourceName === "AbortError";
