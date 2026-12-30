@@ -12,7 +12,7 @@ import {
 } from "./webhook-retry.worker";
 import {
   findBoundedChannelWritebackCandidates,
-  getBoundedChannelWritebackHealth,
+  getBoundedShopifyFlowWritebackHealth,
 } from "./channel-writeback.service";
 import {
   handoffLegacyShipmentToChannelFulfillment,
@@ -262,13 +262,18 @@ async function countAndSample(
   countQuery: any,
   sampleQuery: any,
 ): Promise<{ count: number; sample: unknown[] }> {
-  const [countResult, sampleResult] = await Promise.all([
-    db.execute(countQuery),
-    db.execute(sampleQuery),
+  // A failed count must not leave its sample query running (or vice versa)
+  // when the next expensive observation starts. Keep both reads concurrent
+  // but wait for both to settle, including a synchronously thrown failure.
+  const [countResult, sampleResult] = await Promise.allSettled([
+    Promise.resolve().then(() => db.execute(countQuery)),
+    Promise.resolve().then(() => db.execute(sampleQuery)),
   ]);
+  if (countResult.status === "rejected") throw countResult.reason;
+  if (sampleResult.status === "rejected") throw sampleResult.reason;
   return {
-    count: countFrom(countResult),
-    sample: rows(sampleResult),
+    count: countFrom(countResult.value),
+    sample: rows(sampleResult.value),
   };
 }
 
@@ -864,18 +869,11 @@ export async function prepareOmsFlowReconciliationIssues(db: any): Promise<
 }
 
 export async function collectOmsFlowReconciliationIssues(db: any): Promise<OmsOpsIssue[]> {
-  // The standalone scheduler needs only Shopify and retains the original
-  // concurrent detectors. Only the Ops Health aggregate defers its shared read.
-  const [outcomes, shopify] = await Promise.all([
-    collectIndependentFlowChecks(db),
-    flowCheck("SHOPIFY_SHIPMENT_FULFILLMENT_NOT_PUSHED", getBoundedChannelWritebackHealth(db, {
-      windowDays: 14, sampleLimit: 10, provider: "shopify", caller: "flow_reconciliation",
-    }).then(health => ({
-      count: health.byProvider.find(row => row.provider === "shopify")?.missing ?? 0,
-      sample: health.exceptions.filter(row => row.provider === "shopify").slice(0, 10),
-    }))),
-  ]);
-  return formatOmsFlowReconciliationIssues([...outcomes, shopify]);
+  // Drain this scheduler invocation's independent detector fan-out before
+  // admitting its expensive bounded writeback read. Complete with the
+  // same named outcome even on timeout so other repairs still progress.
+  const complete = await prepareOmsFlowReconciliationIssues(db);
+  return complete(getBoundedShopifyFlowWritebackHealth(db));
 }
 
 function formatOmsFlowReconciliationIssues(outcomes: FlowCheckOutcome[]): OmsOpsIssue[] {

@@ -873,12 +873,27 @@
             {
               "kind": "unit",
               "file": "server/modules/oms/__tests__/unit/oms-flow-reconciliation.service.test.ts",
-              "caseName": "runs the standalone Shopify detector once alongside independent flow reads"
+              "caseName": "runs the standalone Shopify projection once after independent flow reads finish"
+            },
+            {
+              "kind": "unit",
+              "file": "server/modules/oms/__tests__/unit/oms-flow-reconciliation.service.test.ts",
+              "caseName": "waits for a failed detector's sibling read before starting the Shopify projection"
             },
             {
               "kind": "unit",
               "file": "server/modules/oms/__tests__/unit/channel-writeback.service.test.ts",
               "caseName": "logs safe caller and separate transaction and observer wall clocks on timeout"
+            },
+            {
+              "kind": "unit",
+              "file": "server/modules/oms/__tests__/unit/channel-writeback.service.test.ts",
+              "caseName": "rejects incomplete or non-Shopify standalone projection evidence"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/shipping/__tests__/integration/package-allocation-ledger.repository.integration.test.ts",
+              "caseName": "keeps a real standalone Shopify projection timeout unavailable"
             },
             {
               "kind": "postgres",

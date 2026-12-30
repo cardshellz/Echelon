@@ -36,7 +36,7 @@ import {
 import { createFulfillmentPushService } from "../../../oms/application/fulfillment-push.service";
 import { createShopifyLabelLifecycleRepository } from "../../../oms/infrastructure/shopify-label-lifecycle.repository";
 import { createShopifyLabelLifecycleService } from "../../../oms/application/shopify-label-lifecycle.service";
-import { findChannelWritebackCandidates, findBoundedChannelWritebackCandidates, getBoundedChannelWritebackHealth, getBoundedOpsChannelWritebackHealth, getBoundedCanonicalWritebackHealth, findBoundedHistoricalWritebackPage, getHistoricalWritebackCursor } from "../../../oms/application/channel-writeback.service";
+import { findChannelWritebackCandidates, findBoundedChannelWritebackCandidates, getBoundedChannelWritebackHealth, getBoundedShopifyFlowWritebackHealth, getBoundedOpsChannelWritebackHealth, getBoundedCanonicalWritebackHealth, findBoundedHistoricalWritebackPage, getHistoricalWritebackCursor } from "../../../oms/application/channel-writeback.service";
 import { runFulfillmentSweep } from "../../../oms/application/fulfillment-sweeper.scheduler";
 import { sql } from "drizzle-orm";
 import { currentPushedShipmentItemQuantitySql } from "../../../oms/infrastructure/channel-fulfillment-package-coverage.sql";
@@ -7396,6 +7396,10 @@ describeWithDisposableDb("Package allocation ledger PostgreSQL guarantees", () =
     expect(shared.health.byProvider).toEqual(result.byProvider);
     expect(shared.health.exceptions).toEqual(result.exceptions);
     expect(shared.shopifyFlow).toEqual({ count: scopedShopify.missing, sample: scopedShopify.exceptions });
+    const projectedStarted = performance.now();
+    const projected = await getBoundedShopifyFlowWritebackHealth(getTestDb());
+    console.info("writeback production-scale standalone projected health elapsed_ms", Math.round(performance.now()-projectedStarted));
+    expect(projected).toEqual({ count: scopedShopify.missing, sample: scopedShopify.exceptions });
     const historical = await findBoundedChannelWritebackCandidates(getTestDb(), {maxAgeDays:null,minAgeDays:30,limit:100,excludePendingRetries:true});
     expect(historical).toHaveLength(100);
     expect(historical.every(row=>!row.pending_retry && new Date(row.shipped_at!).getTime() < Date.now()-30*86400_000)).toBe(true);
@@ -7439,6 +7443,13 @@ describeWithDisposableDb("Package allocation ledger PostgreSQL guarantees", () =
     expect(shared.shopifyFlow.count).toBe(scoped.missing);
     expect(shared.shopifyFlow.sample).toEqual(scoped.exceptions);
     expect(shared.shopifyFlow.sample.map(row => row.shipment_id)).toEqual(Array.from({ length: 10 }, (_, i) => 10061+i));
+    expect(await getBoundedShopifyFlowWritebackHealth(getTestDb())).toEqual({ count: scoped.missing, sample: scoped.exceptions });
+    await pool.query(`
+      UPDATE oms.oms_orders SET channel_id=9001 WHERE id>10060;
+      UPDATE oms.oms_order_lines SET fulfillment_provider='ebay' WHERE order_id>10060;
+      ANALYZE;
+    `);
+    expect(await getBoundedShopifyFlowWritebackHealth(getTestDb())).toEqual({ count:0, sample:[] });
   });
 
   it("observes twelve dispatched canonical packages behind a queued legacy parent without legacy replay", async () => {
@@ -7554,6 +7565,22 @@ describeWithDisposableDb("Package allocation ledger PostgreSQL guarantees", () =
     expect(await getHistoricalWritebackCursor(getTestDb(),"shopify")).toEqual({afterId:0,throughId:0});
     await pool.query("DELETE FROM oms.channel_writeback_scan_checkpoint");
   }, 30_000);
+
+  it("keeps a real standalone Shopify projection timeout unavailable", async () => {
+    const db = getTestDb();
+    const bounded = {
+      transaction: (fn: (nested: any) => any) => db.transaction(async tx => fn({
+        execute: (query: any) => {
+          const text = JSON.stringify(query);
+          return text.includes("jsonb_agg(summary ORDER BY provider)")
+            ? tx.execute(sql`SELECT pg_sleep(6)`)
+            : tx.execute(query);
+        },
+      })),
+    };
+    await expect(getBoundedShopifyFlowWritebackHealth(bounded)).rejects.toMatchObject({ code: "57014" });
+    expect((await db.execute(sql`SELECT 1 AS alive`)).rows).toEqual([{ alive: 1 }]);
+  }, 10_000);
 
   it("rolls back the observer savepoint on a real PostgreSQL statement timeout", async () => {
     await getTestDb().transaction(async (tx) => {

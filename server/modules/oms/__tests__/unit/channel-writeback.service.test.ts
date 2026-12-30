@@ -8,6 +8,7 @@ import {
   findDropshipWritebackCandidates,
   getChannelWritebackHealth,
   getBoundedChannelWritebackHealth,
+  getBoundedShopifyFlowWritebackHealth,
 } from "../../application/channel-writeback.service";
 
 import { spyLoggerJson } from "../../../../__tests__/helpers/logger-spy";
@@ -94,12 +95,10 @@ describe("channel-writeback.service", () => {
         return { rows: [] };
       });
       const scoped = { transaction: async (fn: (tx: {execute: typeof execute}) => Promise<unknown>) => fn({ execute }) };
-      await expect(getBoundedChannelWritebackHealth(scoped, {
-        windowDays: 14, sampleLimit: 10, provider: "shopify", caller: "flow_reconciliation",
-      })).rejects.toBe(timeout);
+      await expect(getBoundedShopifyFlowWritebackHealth(scoped)).rejects.toBe(timeout);
       const observed = warn.mock.calls.map(([line]) => JSON.parse(String(line))).find(row => row.action === "oms.channel_writeback_query");
       expect(observed).toMatchObject({
-        operation: "health", scope: "shopify", caller: "flow_reconciliation", window_days: 14, sample_limit: 10,
+        operation: "health", scope: "all", projection_scope: "shopify", caller: "flow_reconciliation", window_days: 14, sample_limit: 10,
         outcome: "unavailable", error_code: "statement_timeout", transaction_ready_ms: expect.any(Number),
         observer_read_ms: expect.any(Number), elapsed_ms: expect.any(Number),
       });
@@ -112,6 +111,27 @@ describe("channel-writeback.service", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+
+  it("rejects incomplete or non-Shopify standalone projection evidence", async () => {
+    const dispatcher = (payload: unknown) => ({
+      transaction: async (fn: (tx: any) => Promise<unknown>) => fn({
+        execute: async (query: unknown) => dialect.sqlToQuery(query as any).sql.includes("jsonb_agg(summary ORDER BY provider)")
+          ? { rows: [payload] } : { rows: [] },
+      }),
+    });
+    await expect(getBoundedShopifyFlowWritebackHealth(dispatcher({
+      summary: [{ provider: "shopify", missing: 1 }], exceptions: [],
+    }))).rejects.toThrow("incomplete Shopify projection");
+    await expect(getBoundedShopifyFlowWritebackHealth(dispatcher({
+      summary: [{ provider: "ebay", missing: 1 }], exceptions: [{ provider: "ebay", shipment_id: 1 }],
+    }))).rejects.toThrow("incomplete Shopify projection");
+    await expect(getBoundedShopifyFlowWritebackHealth(dispatcher({
+      summary: [{ provider: "shopify" }], exceptions: [],
+    }))).rejects.toThrow("incomplete Shopify projection");
+    await expect(getBoundedShopifyFlowWritebackHealth(dispatcher({
+      summary: [], exceptions: [],
+    }))).resolves.toEqual({ count: 0, sample: [] });
   });
 
   it("returns only missing physical shipment candidates", async () => {
