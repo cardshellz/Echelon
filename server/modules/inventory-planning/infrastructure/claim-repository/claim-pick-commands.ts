@@ -21,6 +21,7 @@ import {
 } from "./claim-operation-commands";
 import { materializePooledFollowerPick, replanPooledFollowerClaims } from "./claim-pooled-conversions";
 import {
+  assertNoUnreconciledShipmentDebit,
   loadClaimById,
   loadClaimProductIds,
   loadOrder,
@@ -146,6 +147,9 @@ export async function executePickClaimLine(
       let claim = lockedClaim;
       const pickWarehouseId = await requirePickableLocation(client, command.warehouseLocationId, order.warehouseId);
       let line = await loadFulfillmentClaimLine(client, claim.id, command.orderItemId);
+      if (command.wmsProgress?.pickCorrectionId) {
+        await assertNoUnreconciledShipmentDebit(client, order.orderId, command.orderItemId, line.targetVariantId);
+      }
       if (command.wmsProgress) {
         const expectedPicked = BigInt(command.wmsProgress.expectedPickedQuantity);
         const expectedFulfilled = BigInt(command.wmsProgress.expectedFulfilledQuantity ?? 0);

@@ -44,6 +44,9 @@ export type LockedOrder = {
   warehouseStatus: string;
   onHold: boolean;
   lines: OrderLine[];
+  /** Fulfilled tracked line identities without matching pick progress; not fresh demand. */
+  missingPickOrderItemIds: number[];
+  terminalUnfulfilledOrderItemIds: number[];
 };
 
 export type RuntimeAuthority = {
@@ -224,9 +227,16 @@ export function isRetryableTransactionError(error: unknown): boolean {
     || code === "CYCLE_COUNT_CLAIM_SET_CHANGED"
     || code === "CYCLE_COUNT_ORDER_DEMAND_CHANGED"
     || code === "CYCLE_COUNT_TRANSFORMATION_GRAPH_CHANGED") return true;
-  return code === "23505"
-    && String((error as { constraint?: unknown })?.constraint ?? "")
-      === "availability_claim_commands_idempotency_uq";
+  // Two SERIALIZABLE transactions may begin before the first acquires its
+  // order/product locks. A later INSERT can see the unique-index winner even
+  // though its snapshot did not see the new claim. Retry only these specific
+  // lifecycle keys, reloading intent and current ownership on a fresh snapshot.
+  return code === "23505" && [
+    "availability_claim_commands_idempotency_uq",
+    "availability_claims_key_uq",
+    "availability_claims_order_revision_uq",
+    "availability_claims_one_active_order_uq",
+  ].includes(String((error as { constraint?: unknown })?.constraint ?? ""));
 }
 
 export async function rollback(client: PoolClient, originalError: unknown): Promise<never> {

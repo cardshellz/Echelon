@@ -1,3 +1,4 @@
+import type { ConfirmedShipmentClaimFence } from "@shared/types/inventory-availability-claims";
 import { createHash } from "node:crypto";
 
 import type {
@@ -116,6 +117,11 @@ export const CLAIM_SUPPLY_REFRESH_DECLINED_CODES: ReadonlySet<string> = new Set(
   "CLAIM_SUPPLY_REFRESH_LINE_REGRESSION",
   "CLAIM_SUPPLY_REFRESH_PICK_IN_PROGRESS",
   "CLAIM_SUPPLY_REFRESH_DEMAND_CHANGED",
+  "ORDER_MISSING_PICK_CUSTODY_REVIEW_REQUIRED",
+  "ORDER_TERMINAL_DEMAND_REVIEW_REQUIRED",
+  "POOLED_FOLLOWER_TERMINAL_REVIEW_REQUIRED",
+  "CONFIRMED_SHIPMENT_PICK_DEMAND_CHANGED",
+  "CORRECTION_CHANGED",
   "REPLACEMENT_ORDER_NOT_CLAIMABLE",
   "ACTIVE_CLAIM_CHANGED",
 ]);
@@ -132,16 +138,17 @@ export type ClaimSupplyRefreshOutcome =
  */
 export async function refreshCanonicalClaimSupply(
   context: InventoryAvailabilityRuntimeClaimContext,
-  input: { orderId: number; claimId: string; actor: string; reason: string; pickingAssignmentRevision?: string },
+  input: { orderId: number; claimId: string; actor: string; reason: string; pickingAssignmentRevision?: string; confirmedShipmentOrderItemId?: number; confirmedShipmentCorrection?: ConfirmedShipmentClaimFence },
 ): Promise<ClaimSupplyRefreshOutcome> {
   try {
     const result = await context.canonical.replaceOrderClaim({
       orderId: input.orderId,
       expectedClaimId: input.claimId,
-      idempotencyKey: commandKey("refresh-claim-supply", { orderId: input.orderId, claimId: input.claimId }),
+      idempotencyKey: commandKey(input.confirmedShipmentOrderItemId !== undefined ? "refresh-confirmed-shipment-supply" : "refresh-claim-supply", { orderId: input.orderId, claimId: input.claimId, ...(input.confirmedShipmentOrderItemId !== undefined ? { orderItemId: input.confirmedShipmentOrderItemId, correction: input.confirmedShipmentCorrection } : {}) }),
       actor: input.actor,
       reason: input.reason,
       refreshSupply: true,
+      ...(input.confirmedShipmentOrderItemId !== undefined ? { recordConfirmedShipment: true, confirmedShipmentOrderItemId: input.confirmedShipmentOrderItemId, confirmedShipmentCorrection: input.confirmedShipmentCorrection } : {}),
       ...(input.pickingAssignmentRevision === undefined ? {} : { pickingAssignmentRevision: input.pickingAssignmentRevision }),
     });
     return {
@@ -170,6 +177,11 @@ export const CLAIM_DISPLACEMENT_DECLINED_CODES: ReadonlySet<string> = new Set([
   "CLAIM_SUPPLY_REFRESH_NO_IMPROVEMENT",
   "CLAIM_SUPPLY_REFRESH_DEMAND_CHANGED",
   "REPLACEMENT_ORDER_NOT_CLAIMABLE",
+  "ORDER_MISSING_PICK_CUSTODY_REVIEW_REQUIRED",
+  "ORDER_TERMINAL_DEMAND_REVIEW_REQUIRED",
+  "POOLED_FOLLOWER_TERMINAL_REVIEW_REQUIRED",
+  "CONFIRMED_SHIPMENT_PICK_DEMAND_CHANGED",
+  "CORRECTION_CHANGED",
   "ACTIVE_CLAIM_CHANGED",
 ]);
 
@@ -184,7 +196,7 @@ export type ClaimDisplacementOutcome =
  */
 export async function displaceClaimsForConfirmedShipment(
   context: InventoryAvailabilityRuntimeClaimContext,
-  input: { orderId: number; claimId: string; orderItemId: number; quantity: number; actor: string; reason: string },
+  input: { orderId: number; claimId: string; orderItemId: number; quantity: number; actor: string; reason: string; confirmedShipmentCorrection: ConfirmedShipmentClaimFence },
 ): Promise<ClaimDisplacementOutcome> {
   try {
     const result = await context.canonical.displaceForConfirmedShipment({
@@ -192,8 +204,9 @@ export async function displaceClaimsForConfirmedShipment(
       expectedClaimId: input.claimId,
       orderItemId: input.orderItemId,
       quantity: String(input.quantity),
-      idempotencyKey: commandKey("displace-confirmed-shipment", {
-        orderId: input.orderId, claimId: input.claimId, orderItemId: input.orderItemId, quantity: input.quantity }),
+      confirmedShipmentCorrection: input.confirmedShipmentCorrection,
+      idempotencyKey: commandKey("displace-confirmed-shipment-fenced", {
+        orderId: input.orderId, claimId: input.claimId, orderItemId: input.orderItemId, quantity: input.quantity, correction: input.confirmedShipmentCorrection }),
       actor: input.actor,
       reason: input.reason,
     });
@@ -236,14 +249,16 @@ export async function claimCanonicalOrderForPick(
  */
 export async function claimCanonicalOrderForConfirmedShipment(
   context: InventoryAvailabilityRuntimeClaimContext,
-  input: { orderId: number; priorClaimId: string | null; actor: string; reason: string },
+  input: { orderId: number; orderItemId: number; priorClaimId: string | null; actor: string; reason: string; confirmedShipmentCorrection: ConfirmedShipmentClaimFence },
 ): Promise<string | null> {
   const result = await context.canonical.claimOrder({
     orderId: input.orderId,
-    idempotencyKey: commandKey("claim-confirmed-shipment", { orderId: input.orderId, priorClaimId: input.priorClaimId }),
+    idempotencyKey: commandKey("claim-confirmed-shipment-item", { orderId: input.orderId, orderItemId: input.orderItemId, priorClaimId: input.priorClaimId, correction: input.confirmedShipmentCorrection }),
     actor: input.actor,
     reason: input.reason,
     recordConfirmedShipment: true,
+    confirmedShipmentOrderItemId: input.orderItemId,
+    confirmedShipmentCorrection: input.confirmedShipmentCorrection,
   });
   if (result.outcome === "no_claim_required") return null;
   if (result.outcome !== "claimed") throw invalidCanonicalResult("claim_order_confirmed_shipment", result, context);

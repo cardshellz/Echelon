@@ -636,7 +636,8 @@ describe("PostgresInventoryAvailabilityClaimRepository", () => {
     const fake = createPool(async (text) => {
       if (text.startsWith("BEGIN") || text === "COMMIT" || text === "ROLLBACK") return { rows: [] };
       if (text.includes("FROM inventory.availability_claim_commands")) return { rows: [] };
-      if (text.includes("FROM wms.pick_corrections")) return { rows: [{ id: 1 }] };
+      if (text.includes("FROM wms.pick_corrections")) return { rows: [{ id: 1,physical_shipment_id:"20" }] };
+      if (mode === "correction" && text.includes("FROM wms.physical_shipment_items")) return { rows: [] };
       if (text.includes("FROM inventory.availability_runtime_authority")) {
         return { rows: [{ authority: "canonical", activation_run_id: "8", revision: "2" }] };
       }
@@ -664,6 +665,8 @@ describe("PostgresInventoryAvailabilityClaimRepository", () => {
         return { rows: [{ order_id: 70, warehouse_id: 1, warehouse_status: "ready", on_hold: 0,
           order_edit_operation_id: mode === "edit_held" ? "00000000-0000-4000-8000-000000000001" : null }] };
       }
+      if (mode === "correction" && text.includes("FROM inventory.inventory_transactions t")
+        && text.includes("t.transaction_type IN ('ship','return')")) return { rows: [] };
       if (text.includes("FROM wms.order_items")) {
         return {
           rows: [{

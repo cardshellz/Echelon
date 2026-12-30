@@ -14,6 +14,7 @@ import { costEvidenceTransactionFromPg } from "../../../inventory/infrastructure
 import { ensureLotCostQuantityBasis } from "../../../inventory/infrastructure/cost-quantity.repository";
 import { PostgresInventoryAvailabilityClaimRepository } from "../../infrastructure/inventory-availability-claim.repository";
 import { PickCorrectionService } from "../../../orders/application/pick-correction.service";
+import { getFlowBucketSamples } from "../../../oms/application/flow-waterfall.service";
 import { observeMissingPick } from "../../../wms/infrastructure/pick-correction.repository";
 import { PostgresCanonicalClaimDispatchRepository } from "../../infrastructure/inventory-availability-dispatch.repository";
 import { WmsCanonicalClaimDispatchSourceOwner } from "../../../wms/infrastructure/canonical-claim-dispatch-source";
@@ -689,6 +690,132 @@ suite.sequential("canonical picker case conversions with active quantity authori
     await context.pool.query("UPDATE inventory.replen_rules SET auto_replen=0; UPDATE inventory.warehouse_settings SET warehouse_code='DEFAULT'");
     await expect(owner.pickClaimLine(command())).resolves.toMatchObject({ outcome:"picked" });
   });
+  it.each(["ready","shipped","completed"])("retains an existing missing-pick reservation on %s instead of releasing or re-reserving it", async warehouseStatus => {
+    await context.pool.query("UPDATE wms.orders SET warehouse_status=$1 WHERE id=2", [warehouseStatus]);
+    await context.pool.query("UPDATE wms.order_items SET fulfilled_quantity=2 WHERE id=21");
+    const before = await evidence();
+    await expect(owner.replaceOrderClaim({orderId:2,expectedClaimId:claimId,idempotencyKey:"ordinary-debt-replace",actor:"oms",reason:"Demand reconciliation"}))
+      .rejects.toMatchObject({code:"ORDER_MISSING_PICK_CUSTODY_REVIEW_REQUIRED",context:{orderItemIds:[21]}});
+    await expect(owner.releaseOrderClaim({orderId:2,expectedClaimId:claimId,expectedWarehouseStatus:warehouseStatus,requireNoClaimableDemand:true,
+      disposition:"release",idempotencyKey:"guarded-debt-release",actor:"oms",reason:"No current demand"}))
+      .rejects.toMatchObject({code:"ORDER_MISSING_PICK_CUSTODY_REVIEW_REQUIRED"});
+    await expect(owner.releaseOrderClaim({orderId:2,expectedClaimId:claimId,disposition:"release",
+      idempotencyKey:"unconditional-debt-release",actor:"oms",reason:"Release historical reservation"}))
+      .rejects.toMatchObject({code:"ORDER_MISSING_PICK_CUSTODY_REVIEW_REQUIRED"});
+    expect(await evidence()).toEqual(before);
+  });
+
+  it("does not release a partially fulfilled claim merely because the WMS header says shipped", async () => {
+    await context.pool.query("UPDATE wms.orders SET warehouse_status='shipped' WHERE id=2");
+    await context.pool.query("UPDATE wms.order_items SET fulfilled_quantity=1,picked_quantity=1 WHERE id=21");
+    const before = await evidence();
+    await expect(owner.releaseOrderClaim({orderId:2,expectedClaimId:claimId,expectedWarehouseStatus:"shipped",requireNoClaimableDemand:true,
+      disposition:"release",idempotencyKey:"terminal-partial-release",actor:"oms",reason:"Check terminal contradiction"}))
+      .rejects.toMatchObject({code:"ORDER_TERMINAL_DEMAND_REVIEW_REQUIRED",context:{orderItemIds:[21]}});
+    expect(await evidence()).toEqual(before);
+  });
+
+  it("exposes exact correction source quantities and blockers without changing inventory", async () => {
+    await context.pool.query(`UPDATE wms.orders SET warehouse_status='shipped' WHERE id=2;
+      UPDATE wms.order_items SET fulfilled_quantity=2 WHERE id=21;
+      INSERT INTO wms.physical_shipments(id,provider,provider_physical_shipment_id,status) VALUES(20,'shipstation','review-shipment','shipped');`);
+    const db = drizzle(context.pool);
+    await observeMissingPick(db, {orderItemId:21,physicalShipmentId:20,declaredQuantity:2,pickedQuantity:0,occurredAt:now});
+    const id = (await context.pool.query("SELECT id FROM wms.pick_corrections")).rows[0].id;
+    await context.pool.query("UPDATE wms.pick_corrections SET state='picking_required',answer='yes',assigned_picker_id='picker' WHERE id=$1",[id]);
+    const before = await evidence();
+    const result = await getFlowBucketSamples(db,"PICK_CORRECTION_INVENTORY_BLOCKED");
+    expect(result.rows).toHaveLength(1);
+    expect(result.rows[0]).toMatchObject({
+      correction_id:id,order_item_id:21,physical_shipment_id:"20",current_unpicked_demand:0,
+      reserved_source_qty:"1",resources_truncated:false,evidence_required:"HISTORICAL_CONVERSION_EVIDENCE_REQUIRED",
+      reservation_evidence:[{claimId,sourceVariantId:102,locationId:200,levelId:20,reservedSourceQty:"1",
+        operationType:"break_pack",lotAllocations:[{lotId:5,reservedSourceQty:"1"}],lotsTruncated:false}],
+    });
+    expect(await evidence()).toEqual(before);
+    await context.pool.query("UPDATE wms.order_items SET location='U' WHERE id=21");
+    const missing = await getFlowBucketSamples(db,"PICK_CORRECTION_INVENTORY_BLOCKED");
+    expect(missing.rows[0]).toMatchObject({evidence_required:"ORIGINAL_SOURCE_BIN_REQUIRED"});
+    await context.pool.query("UPDATE wms.order_items SET picked_quantity=1 WHERE id=21");
+    const partial = await getFlowBucketSamples(db,"PICK_CORRECTION_INVENTORY_BLOCKED");
+    expect(partial.rows[0]).toMatchObject({evidence_required:"PARTIAL_OR_QUANTITY_CONFLICT"});
+  });
+
+  it.each(["already-debited","order-level","voided","return"])("blocks a canonical correction with %s prior shipment evidence", async kind => {
+    await context.pool.query(`UPDATE wms.orders SET warehouse_status='shipped' WHERE id=2;
+      UPDATE wms.order_items SET fulfilled_quantity=2 WHERE id=21;
+      INSERT INTO wms.physical_shipments(id,provider,provider_physical_shipment_id,status) VALUES(20,'shipstation','prior-debit-shipment','shipped');
+      INSERT INTO inventory.inventory_transactions(order_id,order_item_id,product_variant_id,from_location_id,transaction_type,
+        variant_qty_delta,variant_qty_before,variant_qty_after,reserved_qty_delta,source_state,target_state,reference_type,voided_at)
+      VALUES(2,${kind==='order-level'?'NULL':'21'},101,100,${kind==='return'?"'return'":"'ship'"},-2,17,15,0,'on_hand','shipped','legacy_shipment',${kind==='voided'?'now()':'NULL'});`);
+    const db = drizzle(context.pool);
+    await observeMissingPick(db,{orderItemId:21,physicalShipmentId:20,declaredQuantity:2,pickedQuantity:0,occurredAt:now});
+    const id = (await context.pool.query("SELECT id FROM wms.pick_corrections")).rows[0].id;
+    await context.pool.query("UPDATE wms.pick_corrections SET state='picking_required',answer='yes',assigned_picker_id='picker',revision=2 WHERE id=$1",[id]);
+    const before = await evidence();
+    await expect(owner.pickClaimLine(command({wmsProgress:{expectedStatus:"pending",expectedPickedQuantity:0,
+      expectedFulfilledQuantity:2,pickCorrectionId:id,pickCorrectionRevision:2,targetStatus:"completed",targetPickedQuantity:2}})))
+      .rejects.toMatchObject({code:"POSTED_INVENTORY_REVIEW_REQUIRED",context:{orderItemId:21}});
+    await expect(owner.replaceOrderClaim({orderId:2,expectedClaimId:claimId,idempotencyKey:"legacy-debit-refresh",actor:"picker",reason:"Historical correction",
+      refreshSupply:true,recordConfirmedShipment:true,confirmedShipmentOrderItemId:21,
+      confirmedShipmentCorrection:{correctionId:id,correctionRevision:2,targetPickedQuantity:2}}))
+      .rejects.toMatchObject({code:"POSTED_INVENTORY_REVIEW_REQUIRED"});
+    expect(await evidence()).toEqual(before);
+  });
+
+  it("uses locked claim target instead of a legacy base-product hint when prior shipment units are already accounted for", async () => {
+    await owner.pickClaimLine(command({quantity:"1",idempotencyKey:"one-earlier-pick",wmsProgress:{
+      expectedStatus:"pending",expectedPickedQuantity:0,expectedFulfilledQuantity:0,targetStatus:"in_progress",targetPickedQuantity:1,
+    }}));
+    await context.pool.query(`UPDATE wms.orders SET warehouse_status='shipped' WHERE id=2;
+      UPDATE wms.order_items SET fulfilled_quantity=2, product_id=20,catalog_product_id=NULL WHERE id=21;
+      INSERT INTO wms.physical_shipments(id,provider,provider_physical_shipment_id,status) VALUES(20,'shipstation','old-hint-shipment','shipped');
+      INSERT INTO inventory.inventory_transactions(order_id,order_item_id,product_variant_id,from_location_id,transaction_type,
+        variant_qty_delta,variant_qty_before,variant_qty_after,reserved_qty_delta,source_state,target_state,reference_type)
+      VALUES(2,21,101,100,'ship',-1,17,17,0,'picked','shipped','legacy_shipment');`);
+    const db = drizzle(context.pool);
+    await observeMissingPick(db,{orderItemId:21,physicalShipmentId:20,declaredQuantity:2,pickedQuantity:1,occurredAt:now});
+    const id=(await context.pool.query("SELECT id FROM wms.pick_corrections")).rows[0].id;
+    await context.pool.query("UPDATE wms.pick_corrections SET state='picking_required',answer='yes',assigned_picker_id='picker',revision=2");
+    const correction=command({quantity:"1",idempotencyKey:"exact-hint-correction",wmsProgress:{
+      expectedStatus:"in_progress",expectedPickedQuantity:1,expectedFulfilledQuantity:2,pickCorrectionId:id,pickCorrectionRevision:2,
+      targetStatus:"completed",targetPickedQuantity:2,
+    }});
+    await context.pool.query("UPDATE wms.physical_shipments SET status='voided' WHERE id=20");
+    const before=await evidence();
+    await expect(owner.pickClaimLine(correction)).rejects.toMatchObject({code:"CORRECTION_CHANGED"});
+    expect(await evidence()).toEqual(before);
+    await context.pool.query("UPDATE wms.physical_shipments SET status='shipped' WHERE id=20");
+    await expect(owner.pickClaimLine(correction)).resolves.toMatchObject({outcome:"picked",quantity:"1"});
+    expect((await context.pool.query("SELECT picked_quantity,product_id FROM wms.order_items WHERE id=21")).rows[0]).toEqual({picked_quantity:2,product_id:20});
+  });
+
+  it("fences immutable physical quantity adjustment before historical claim or stock movement", async () => {
+    await context.pool.query(`UPDATE wms.orders SET warehouse_status='shipped' WHERE id=2;
+      UPDATE wms.order_items SET fulfilled_quantity=2 WHERE id=21;
+      INSERT INTO wms.physical_shipments(id,provider,provider_physical_shipment_id,status) VALUES(20,'shipstation','adjusted-shipment','shipped');
+      INSERT INTO wms.physical_shipment_items(id,physical_shipment_id,wms_order_item_id,product_variant_id,sku,quantity_shipped)
+      VALUES(21,20,21,101,'P5',2);`);
+    // The cutover fixture retains the physical adjustment identity and delta
+    // columns used by this real owner query; migration 182's append-only writer
+    // is verified separately in the physical source integration suite.
+    await context.pool.query(`INSERT INTO wms.physical_shipment_item_quantity_adjustments
+      (physical_shipment_item_id,quantity_delta) VALUES(21,-1);`);
+    const db=drizzle(context.pool);
+    await observeMissingPick(db,{orderItemId:21,physicalShipmentId:20,declaredQuantity:2,pickedQuantity:0,occurredAt:now});
+    const id=(await context.pool.query("SELECT id FROM wms.pick_corrections")).rows[0].id;
+    await context.pool.query("UPDATE wms.pick_corrections SET state='picking_required',answer='yes',assigned_picker_id='picker',revision=2");
+    const before=await evidence();
+    await expect(owner.pickClaimLine(command({wmsProgress:{expectedStatus:"pending",expectedPickedQuantity:0,
+      expectedFulfilledQuantity:2,pickCorrectionId:id,pickCorrectionRevision:2,targetStatus:"completed",targetPickedQuantity:2}})))
+      .rejects.toMatchObject({code:"CORRECTION_SOURCE_REVIEW_REQUIRED"});
+    await expect(owner.replaceOrderClaim({orderId:2,expectedClaimId:claimId,idempotencyKey:"adjusted-refresh",actor:"picker",reason:"Historical correction",
+      refreshSupply:true,recordConfirmedShipment:true,confirmedShipmentOrderItemId:21,
+      confirmedShipmentCorrection:{correctionId:id,correctionRevision:2,targetPickedQuantity:2}}))
+      .rejects.toMatchObject({code:"CORRECTION_SOURCE_REVIEW_REQUIRED"});
+    expect(await evidence()).toEqual(before);
+  });
+
   it("recovers an already-confirmed Yes on a shipped order through the real correction and inventory owners", async () => {
     await context.pool.query(`UPDATE wms.orders SET warehouse_status='shipped' WHERE id=2;
       UPDATE wms.order_items SET fulfilled_quantity=2 WHERE id=21;
@@ -696,14 +823,25 @@ suite.sequential("canonical picker case conversions with active quantity authori
     const db = drizzle(context.pool);
     await observeMissingPick(db, { orderItemId:21,physicalShipmentId:20,declaredQuantity:2,pickedQuantity:0,occurredAt:now });
     const id = (await context.pool.query("SELECT id FROM wms.pick_corrections")).rows[0].id;
-    const service = new PickCorrectionService(db, async ({ correction, actor, targetQuantity }) => {
-      await owner.pickClaimLine(command({ actor, wmsProgress: { expectedStatus:"pending", expectedPickedQuantity:0,
+    const service = new PickCorrectionService(db, async ({ correction, actor, targetQuantity, backgroundRetry }) => {
+      await owner.pickClaimLine(command({ actor, ...(backgroundRetry ? {skipPackageConversions:true,locationStrategy:"strict"} : {}), wmsProgress: { expectedStatus:"pending", expectedPickedQuantity:0,
         expectedFulfilledQuantity:2,pickCorrectionId:id,pickCorrectionRevision:correction.revision,
         targetStatus:"completed",targetPickedQuantity:targetQuantity } }));
     }, () => now);
     const accepted = { commandId:"526b2451-c6c1-464f-bf55-d4e144c12c69",expectedRevision:1,answer:"yes" };
     await context.pool.query("UPDATE inventory.warehouse_settings SET replen_mode='queue'");
     await expect(service.answer(id, accepted, "picker")).rejects.toMatchObject({ code:"CLAIM_PICK_REPLENISHMENT_REQUIRED" });
+    await context.pool.query("UPDATE inventory.warehouse_settings SET replen_mode='inline'");
+    const blockedEvidence = await evidence();
+    const [retry,release] = await Promise.allSettled([
+      service.retryConfirmedPick(id),
+      owner.releaseOrderClaim({orderId:2,expectedClaimId:claimId,disposition:"release",
+        idempotencyKey:"overlapping-correction-release",actor:"oms",reason:"Guarded repair safety",
+        expectedWarehouseStatus:"shipped",requireNoClaimableDemand:true}),
+    ]);
+    expect(retry).toMatchObject({status:"rejected",reason:{code:"CLAIM_PICK_LOCATION_SHORTFALL"}});
+    expect(release).toMatchObject({status:"rejected",reason:{code:"ORDER_MISSING_PICK_CUSTODY_REVIEW_REQUIRED"}});
+    expect(await evidence()).toEqual(blockedEvidence);
     await context.pool.query("UPDATE inventory.warehouse_settings SET replen_mode='inline'");
     await expect(service.answer(id, accepted, "picker")).resolves.toMatchObject({ state:"resolved",pickedQuantity:2,answer:"yes" });
     const before = await evidence();
@@ -862,6 +1000,91 @@ suite.sequential("canonical pooled conversion in-place promotion, transitive cas
 
   afterEach(async () => {
     await context?.close();
+  });
+
+  it("does not reserve a fulfilled line on a nonterminal order, but reserves unrelated and partially shipped current demand", async () => {
+    await context.pool.query(`INSERT INTO wms.orders(id,order_number,warehouse_id,warehouse_status,on_hold)
+      VALUES(3,'#STALE-READY',1,'ready',0),(4,'#MIXED',1,'partially_shipped',0);
+      INSERT INTO wms.order_items(id,order_id,sku,name,location,product_id,catalog_product_id,inventory_tracking,
+        quantity,picked_quantity,fulfilled_quantity,status,on_hold,requires_shipping)
+      VALUES(31,3,'P5','Pack of five','PICK',101,20,true,2,0,2,'pending',false,1),
+      (41,4,'P5','Pack of five','PICK',101,20,true,2,0,2,'pending',false,1),
+      (42,4,'P5','Pack of five','PICK',101,20,true,3,0,0,'pending',false,1),
+      (43,4,'P5','Pack of five','PICK',101,20,true,5,2,2,'in_progress',false,1)`);
+    const before = await context.state();
+    await expect(owner.claimOrder({ orderId:3, idempotencyKey:"stale-ready", actor:"oms", reason:"Reconcile current demand" }))
+      .resolves.toMatchObject({ outcome:"no_claim_required" });
+    expect(await context.state()).toEqual(before);
+    const mixed = await owner.claimOrder({ orderId:4,idempotencyKey:"mixed-current",actor:"oms",reason:"Reconcile current demand" });
+    expect(mixed.outcome).toBe("claimed");
+    if (mixed.outcome !== "claimed") throw new Error("Expected mixed current claim");
+    expect(mixed.plan.lines.map(line => ({ lineKey:line.lineKey, requestedQty:line.requestedQty }))).toEqual([
+      {lineKey:"order-item:42",requestedQty:"3"},
+      {lineKey:"order-item:43",requestedQty:"3"},
+    ]);
+    expect(mixed.plan.resourceClaims.every(resource => resource.lineKey !== "order-item:41")).toBe(true);
+  });
+
+
+  it("fences correction claims to one exact saved Yes and preserves separate current demand under concurrent claims", async () => {
+    await context.pool.query(`INSERT INTO wms.orders(id,order_number,warehouse_id,warehouse_status,on_hold)
+      VALUES(5,'#CONCURRENT-CORRECTIONS',1,'partially_shipped',0);
+      INSERT INTO wms.order_items(id,order_id,sku,name,location,product_id,catalog_product_id,inventory_tracking,
+        quantity,picked_quantity,fulfilled_quantity,status,on_hold,requires_shipping)
+      VALUES(51,5,'P5','Pack of five','PICK',101,20,true,2,0,2,'pending',false,1),
+      (52,5,'P5','Pack of five','PICK',101,20,true,2,0,2,'pending',false,1),
+      (53,5,'P5','Pack of five','PICK',101,20,true,3,0,0,'pending',false,1);
+      INSERT INTO wms.physical_shipments(id,provider,provider_physical_shipment_id,status)
+        VALUES(52,'shipstation','concurrent-correction-shipment','shipped');`);
+    const db = drizzle(context.pool);
+    for (const itemId of [51,52]) await observeMissingPick(db,
+      { orderItemId:itemId,physicalShipmentId:52,declaredQuantity:2,pickedQuantity:0,occurredAt:now });
+    const corrections = (await context.pool.query("SELECT id,order_item_id FROM wms.pick_corrections ORDER BY order_item_id")).rows;
+    const make = (idx:number, rev:number) => ({
+      orderId:5,idempotencyKey:`confirmed-gap-${idx}-${rev}`,actor:"picker",reason:"Confirm exact historical gap",
+      recordConfirmedShipment:true as const,confirmedShipmentOrderItemId:corrections[idx].order_item_id,
+      confirmedShipmentCorrection:{correctionId:corrections[idx].id,correctionRevision:rev,targetPickedQuantity:2},
+    });
+    const before = await context.state();
+    await expect(owner.claimOrder(make(0,1))).rejects.toMatchObject({code:"CORRECTION_CHANGED"});
+    await context.pool.query("UPDATE wms.pick_corrections SET state='picking_required',answer='yes',assigned_picker_id='picker',revision=2");
+    await expect(owner.claimOrder({...make(0,1),idempotencyKey:"stale-confirmed-gap"})).rejects.toMatchObject({code:"CORRECTION_CHANGED"});
+    await expect(owner.claimOrder({...make(0,2),idempotencyKey:"wrong-confirmed-gap",confirmedShipmentOrderItemId:52}))
+      .rejects.toMatchObject({code:"CORRECTION_CHANGED"});
+    expect(await context.state()).toEqual(before);
+    const outcomes = await Promise.allSettled([owner.claimOrder(make(0,2)),owner.claimOrder(make(1,2))]);
+    expect(outcomes.filter(outcome=>outcome.status==="fulfilled")).toHaveLength(1);
+    expect(outcomes.filter(outcome=>outcome.status==="rejected")).toHaveLength(1);
+    const index = outcomes.findIndex(outcome=>outcome.status==="fulfilled");
+    const rejected = outcomes.find(outcome=>outcome.status==="rejected");
+    expect(rejected).toMatchObject({reason:{code:"ORDER_MISSING_PICK_CUSTODY_REVIEW_REQUIRED"}});
+    const result = outcomes[index];
+    if (result.status!=="fulfilled" || result.value.outcome!=="claimed") throw new Error("Expected one confirmed claim");
+    expect(result.value.plan.lines.map(line=>line.lineKey)).toEqual([`order-item:${51+index}`,"order-item:53"]);
+    const committed = await context.state();
+    await expect(owner.claimOrder(make(index,2))).resolves.toMatchObject({idempotentReplay:true,claimId:result.value.claimId});
+    expect(await context.state()).toEqual(committed);
+  });
+
+  it("does not orphan a fulfilled pooled follower while releasing its donor", async () => {
+    await context.pool.query(`INSERT INTO wms.orders(id,order_number,warehouse_id,warehouse_status,on_hold)
+      VALUES (6,'#HISTORICAL-FOLLOWER',1,'ready',0);
+      INSERT INTO wms.order_items(id,order_id,sku,name,location,product_id,catalog_product_id,inventory_tracking,
+        quantity,picked_quantity,fulfilled_quantity,status,on_hold,requires_shipping)
+      VALUES(61,6,'P5','Pack of five','PICK',101,20,true,2,0,0,'pending',false,1)`);
+    const follower = await owner.claimOrder({orderId:6,idempotencyKey:"claim-historical-follower",actor:"oms",reason:"Original accepted order"});
+    if (follower.outcome !== "claimed") throw new Error("Expected follower");
+    expect(follower.plan.pooledOperations?.[0]?.donorClaimId).toBe(donorClaimId);
+    await context.pool.query(`UPDATE wms.orders SET warehouse_status='shipped' WHERE id=6;
+      UPDATE wms.order_items SET fulfilled_quantity=2 WHERE id=61;
+      UPDATE wms.orders SET warehouse_status='cancelled' WHERE id=2;`);
+    const state = await context.state();
+    const activeBefore = (await context.pool.query("SELECT id,status,plan_payload FROM inventory.availability_claims ORDER BY id")).rows;
+    await expect(owner.releaseOrderClaim({orderId:2,expectedClaimId:donorClaimId,disposition:"cancel",
+      idempotencyKey:"cancel-donor-historical-follower",actor:"oms",reason:"Denied orphaning historical follower"}))
+      .rejects.toMatchObject({code:"ORDER_MISSING_PICK_CUSTODY_REVIEW_REQUIRED",context:{orderItemIds:[61]}});
+    expect(await context.state()).toEqual(state);
+    expect((await context.pool.query("SELECT id,status,plan_payload FROM inventory.availability_claims ORDER BY id")).rows).toEqual(activeBefore);
   });
 
   const command = (overrides: Partial<CanonicalAvailabilityClaimPickCommand> = {}): CanonicalAvailabilityClaimPickCommand => ({

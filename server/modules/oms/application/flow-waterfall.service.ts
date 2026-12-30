@@ -46,6 +46,7 @@ import {
   SHIPSTATION_UNMAPPED_PHYSICAL_RULE,
 } from "./shipstation-unmapped-physical";
 import { wmsOmsOrderLinkSql } from "../infrastructure/oms-wms-order-link.sql";
+import { correctionReservationEvidenceSql } from "../../inventory-planning/picking-diagnostic.api";
 
 const DEFAULT_WINDOW_DAYS = 30;
 const MAX_WINDOW_DAYS = 365;
@@ -705,10 +706,53 @@ const BASE_ISSUES: FlowIssueDef[] = [
   {
     code: "PICK_CORRECTION_INVENTORY_BLOCKED", kind: "stuck", stage: "wms_fulfill", severity: "warning",
     message: "Picks confirmed as shipped are waiting on inventory",
-    why: "A picker confirmed these items shipped, but the inventory record could not post yet. The system retries every 30 minutes; the saved reason says what the books need, such as receiving the purchase order or counting the bin.",
+    why: "A picker confirmed these items shipped, but the inventory record could not post yet. The saved reason and exact outstanding source reservations identify what must be reviewed. Do not release already-shipped stock or invent a historical conversion or lot. Current unpicked demand remains a separate commitment.",
     remediation: "MANUAL_REVIEW", replaySafe: false,
     count: () => sql`SELECT COUNT(*)::int AS count FROM wms.pick_corrections c JOIN wms.order_items oi ON oi.id = c.order_item_id JOIN wms.orders wo ON wo.id = oi.order_id WHERE c.state = 'picking_required' AND c.answer = 'yes' AND wo.warehouse_status <> 'cancelled'`,
-    sample: () => sql`SELECT c.id AS correction_id, wo.order_number, oi.sku, oi.location, c.review_reason, c.updated_at AS at FROM wms.pick_corrections c JOIN wms.order_items oi ON oi.id = c.order_item_id JOIN wms.orders wo ON wo.id = oi.order_id WHERE c.state = 'picking_required' AND c.answer = 'yes' AND wo.warehouse_status <> 'cancelled' ORDER BY c.updated_at ASC LIMIT 50`,
+    sample: () => sql`WITH correction_sample AS MATERIALIZED (
+      SELECT c.id AS correction_id, c.revision AS correction_revision, c.physical_shipment_id::text AS physical_shipment_id,
+        wo.order_number, wo.warehouse_id, wo.warehouse_status, oi.id AS order_item_id, oi.sku, oi.location,
+        oi.quantity, oi.picked_quantity, oi.fulfilled_quantity, oi.status AS item_status, oi.short_reason, c.declared_quantity,
+        CASE WHEN oi.status='cancelled' THEN 0 ELSE GREATEST(0,oi.quantity-GREATEST(oi.picked_quantity,oi.fulfilled_quantity)) END AS current_unpicked_demand,
+        c.review_reason, c.updated_at AS at
+      FROM wms.pick_corrections c JOIN wms.order_items oi ON oi.id=c.order_item_id
+      JOIN wms.orders wo ON wo.id=oi.order_id
+      WHERE c.state='picking_required' AND c.answer='yes' AND wo.warehouse_status<>'cancelled'
+      ORDER BY c.updated_at,c.id LIMIT 50
+    )
+    SELECT sample.*, evidence.reserved_source_qty, evidence.resources_truncated, evidence.reservation_evidence,
+      CASE
+        WHEN COALESCE(sample.review_reason,'') LIKE '%POSTED_INVENTORY_REVIEW_REQUIRED%'
+          OR COALESCE(sample.review_reason,'') LIKE 'Shipment inventory already has historical ledger evidence%'
+          THEN 'PRIOR_SHIPMENT_DEBIT_REVIEW'
+        WHEN COALESCE(sample.short_reason,'')='refund_after_pick' OR sample.declared_quantity>sample.quantity
+          OR (sample.picked_quantity>0 AND sample.picked_quantity<sample.declared_quantity)
+          OR (sample.warehouse_status IN ('shipped','completed') AND sample.current_unpicked_demand>0)
+          THEN 'PARTIAL_OR_QUANTITY_CONFLICT'
+        WHEN upper(btrim(COALESCE(sample.location,''))) IN ('','U','UNASSIGNED')
+          OR (SELECT count(*) FROM warehouse.warehouse_locations loc WHERE loc.warehouse_id=sample.warehouse_id
+            AND upper(btrim(loc.code))=upper(btrim(sample.location)))<>1 THEN 'ORIGINAL_SOURCE_BIN_REQUIRED'
+        WHEN evidence.has_conversion_reservation THEN 'HISTORICAL_CONVERSION_EVIDENCE_REQUIRED'
+        ELSE 'SOURCE_AND_LEDGER_REVIEW_REQUIRED'
+      END AS evidence_required,
+      CASE
+        WHEN COALESCE(sample.review_reason,'') LIKE '%POSTED_INVENTORY_REVIEW_REQUIRED%'
+          OR COALESCE(sample.review_reason,'') LIKE 'Shipment inventory already has historical ledger evidence%'
+          THEN 'Reconcile the already-posted shipment debit and original lot evidence. Do not deduct stock a second time.'
+        WHEN COALESCE(sample.short_reason,'')='refund_after_pick' OR sample.declared_quantity>sample.quantity
+          OR (sample.picked_quantity>0 AND sample.picked_quantity<sample.declared_quantity)
+          OR (sample.warehouse_status IN ('shipped','completed') AND sample.current_unpicked_demand>0)
+          THEN 'Reconcile the actual shipped quantity, refund and existing picked custody before any new movement.'
+        WHEN upper(btrim(COALESCE(sample.location,''))) IN ('','U','UNASSIGNED')
+          OR (SELECT count(*) FROM warehouse.warehouse_locations loc WHERE loc.warehouse_id=sample.warehouse_id
+            AND upper(btrim(loc.code))=upper(btrim(sample.location)))<>1
+          THEN 'Find the exact original source bin and verify shipment and lot evidence; do not choose today''s bin.'
+        WHEN evidence.has_conversion_reservation
+          THEN 'Verify the original conversion and source lot. An existing case reservation does not establish that a case was opened.'
+        ELSE 'Compare exact pick, shipment and source-lot evidence; preserve outstanding stock custody until validated.'
+      END AS next_action
+    FROM correction_sample sample CROSS JOIN LATERAL (${correctionReservationEvidenceSql(sql`sample.order_item_id`)}) evidence
+    ORDER BY sample.at,sample.correction_id`,
   },
   {
     code: "LINE_HELD_AGING", kind: "stuck", stage: "wms_fulfill", severity: "warning",

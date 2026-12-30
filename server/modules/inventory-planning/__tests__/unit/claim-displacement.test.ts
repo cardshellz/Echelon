@@ -55,7 +55,7 @@ describe("selectDisplacementDonors", () => {
 });
 
 describe("displacement command and result contracts", () => {
-  const command = { orderId: 63688, expectedClaimId: "9", orderItemId: 5, quantity: "10",
+  const command = { orderId: 63688, expectedClaimId: "9", orderItemId: 5, quantity: "10",confirmedShipmentCorrection:{correctionId:10,correctionRevision:2,targetPickedQuantity:10},
     idempotencyKey: "k", actor: "picker", reason: "record shipped units" };
 
   it("requires a positive quantity and an exact recipient claim", () => {
@@ -79,7 +79,7 @@ describe("displacement command and result contracts", () => {
 describe("displaceClaimsForConfirmedShipment", () => {
   const context = (displace: ReturnType<typeof vi.fn>) =>
     ({ canonical: { displaceForConfirmedShipment: displace } } as unknown as InventoryAvailabilityRuntimeClaimContext);
-  const input = { orderId: 63688, claimId: "9", orderItemId: 5, quantity: 10, actor: "picker", reason: "r" };
+  const input = { orderId: 63688, claimId: "9", orderItemId: 5, quantity: 10, actor: "picker", reason: "r", confirmedShipmentCorrection:{correctionId:10,correctionRevision:2,targetPickedQuantity:10} };
 
   it("sends a schema-valid command keyed by the recipient claim and line", async () => {
     const displace = vi.fn(async () => ({ replacementClaim: { claimId: "12" }, displacedOrderIds: [63815, 63808] }));
