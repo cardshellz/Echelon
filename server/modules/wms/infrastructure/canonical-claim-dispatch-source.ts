@@ -69,7 +69,9 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
         "WMS_DISPATCH_SPLIT_IDENTITY_CHANGED", "Root source no longer maps to the reviewed physical package");
       return { ...proof, allocation: proof.target.allocation, partition: proof.members };
     }
-    return { ...await assertWholeCarrierConfirmedPhysicalSource(client, ids, locked, true), partition: null };
+    const proof = await assertWholeCarrierConfirmedPhysicalSource(client, ids, locked, true);
+    const shipmentReview = await assertHistoricalShipmentReviewMapping(client, ids.sourceShipmentItemId, ids.physicalShipmentItemId);
+    return { ...proof, partition: null, shipmentReview };
   }
 
   previewSourceForPreparation(input: Parameters<CanonicalClaimDispatchSourcePreparationOwner["lockSourceForPreparation"]>[0]):
@@ -133,7 +135,7 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
       "WMS_DISPATCH_IDENTITY_MISMATCH", "Source shipment belongs to another order");
     await assertShipmentNotRetiredPg(client, command.outboundShipmentId, command.sourceShipmentItemId);
     requireFact(!header.held, "WMS_DISPATCH_HELD", "The source shipment is held");
-    requireFact(header.status === "shipped" && !header.cancelled && !header.voided && !header.requires_review
+    requireFact(header.status === "shipped" && !header.cancelled && !header.voided && (!header.requires_review || this.reviewedHistorical)
       && header.shipment_purpose === "customer_fulfillment" && header.replaces_shipment_id === null,
     "WMS_DISPATCH_NOT_AUTHORIZED", "Dispatch requires an unheld, shipped customer source without cancellation, replacement or review");
 
@@ -222,6 +224,12 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
         sourceShipmentItemId: source.id, orderItemId: item.id, productVariantId: command.productVariantId,
         physicalShipmentItemId: identity.id, physicalShipmentId: identity.physical_shipment_id, quantity: source.qty,
       }, locked, this.reviewedHistorical);
+      // The ordinary header guard remains fail-closed. Historical mode may
+      // settle only independently proven shipped custody, never clear a flag
+      // or authorize a provider action. The partition path checks every member.
+      if (header.requires_review && !partitioned) {
+        await assertHistoricalShipmentReviewMapping(client, source.id, physicalItem.id);
+      }
       physicalQuantity = String(physicalItem.quantity_shipped);
     }
     const preparedSourceSchema = canonicalClaimDispatchEvidenceSchema.shape.source.innerType().extend({ warehouseLocationId: id.nullable() })
@@ -366,11 +374,57 @@ async function assertWholeCarrierConfirmedPhysicalSource(
   return { physical, allocation, carrier: carrier.rows[0] };
 }
 
+/**
+ * A historical review flag is not proof that carrier custody is outstanding.
+ * Admit only the three known historical provider/control-plane reasons and
+ * require the exact repaired/current provider mapping of this shipped source.
+ * Caller already locks WMS source/header and physical rows in dispatch order.
+ * Carrier, current allocation, complete commercial line and inventory/cost
+ * proof remain mandatory in the historical tool. This result is hash-bound.
+ * No review flag, carrier command, shipment or provider state is changed.
+ */
+async function assertHistoricalShipmentReviewMapping(
+  client: Parameters<CanonicalClaimDispatchSourceOwner["lockDispatchSource"]>[0]["client"],
+  sourceId: number, physicalItemId: string,
+) {
+  const header = (await client.query(`SELECT header.id,header.requires_review
+    FROM wms.outbound_shipment_items source
+    JOIN wms.outbound_shipments header ON header.id=source.shipment_id
+    WHERE source.id=$1`, [sourceId])).rows[0];
+  requireFact(!!header, "WMS_DISPATCH_NOT_AUTHORIZED", "Historical review source header is missing");
+  if (!header.requires_review) return null;
+  const evidence = (await client.query(`SELECT header.id,header.review_reason,
+      header.shipstation_order_id,header.engine_order_ref,
+      source.id AS source_id,item.id::text AS physical_item_id,
+      package.id::text AS physical_id,package.provider_physical_shipment_id
+    FROM wms.outbound_shipment_items source
+    JOIN wms.outbound_shipments header ON header.id=source.shipment_id
+    JOIN wms.physical_shipment_items item ON item.id=$2::bigint
+    JOIN wms.physical_shipments package ON package.id=item.physical_shipment_id
+    WHERE source.id=$1 AND header.requires_review AND header.status='shipped'
+      AND NOT header.held AND header.voided_at IS NULL AND header.cancelled_at IS NULL
+      AND header.shipping_engine='shipstation' AND package.provider='shipstation'
+      AND header.shipstation_order_id IS NOT NULL AND header.shipstation_order_id>0
+      AND header.engine_order_ref=header.shipstation_order_id::text
+      AND package.status='shipped' AND source.tracking_id=package.provider_physical_shipment_id
+      AND header.external_fulfillment_id='shipstation_shipment:'||package.provider_physical_shipment_id
+      AND BTRIM(header.tracking_number)<>'' AND BTRIM(header.tracking_number)=BTRIM(package.tracking_number)
+      AND source.order_item_id=item.wms_order_item_id AND source.product_variant_id=item.product_variant_id
+      AND source.qty=item.quantity_shipped AND source.qty>0`, [sourceId, physicalItemId])).rows;
+  requireFact(evidence.length===1 && evidence[0].id===header.id
+    && ["shipstation_duplicate_order_key_repaired","shipstation_push_retry_exhausted",
+      'could not obtain lock on row in relation "cutover_admission_fence"'].includes(evidence[0].review_reason),
+    "WMS_DISPATCH_HISTORICAL_REVIEW_UNPROVEN",
+    "Flagged historical source requires a known review reason and exact current ShipStation order and physical-package mapping");
+  return evidence[0];
+}
+
 type PartitionedHistoricalMember = {
   sourceShipmentItemId: number; outboundShipmentId: number; physicalShipmentItemId: string;
   physicalShipmentId: string; quantity: number;
   allocation: { plan_id: string; current_plan_id: string; entry_id: string; current_entry_id: string };
   carrier: { label_id: string; event_id: string; command_id: string; status: string; last_error_code: string | null };
+  shipmentReview?: Record<string, unknown> | null;
 };
 
 /**
@@ -402,7 +456,7 @@ async function readRootPartition(
       && item.qty > 0 && (item.commercial_requested_qty === null || item.commercial_requested_qty === item.qty)
       && item.shipment_item_purpose === "customer_fulfillment" && item.provider_membership_state === "authoritative"
       && item.replacement_for_order_item_id === null && item.correction_for_shipment_item_id === null
-      && item.status === "shipped" && !item.held && !item.requires_review && item.cancelled_at === null && item.voided_at === null
+      && item.status === "shipped" && !item.held && (!item.requires_review || historical) && item.cancelled_at === null && item.voided_at === null
       && item.header_purpose === "customer_fulfillment" && item.replaces_shipment_id === null
       && typeof item.tracking_id === "string" && /^[1-9][0-9]*$/.test(item.tracking_id.trim())
       && item.external_fulfillment_id?.trim() === `shipstation_shipment:${item.tracking_id.trim()}`
@@ -517,7 +571,9 @@ async function readRootPartition(
     members.push({ sourceShipmentItemId:source.id,outboundShipmentId:source.shipment_id,
       physicalShipmentItemId:item.item_id,physicalShipmentId:item.package_id,quantity:source.qty,
       allocation:{plan_id:item.origin_plan_id,current_plan_id:retained[0].plan_id,entry_id:item.entry_id,current_entry_id:retained[0].entry_id},
-      carrier:carrier.rows[0] });
+      carrier:carrier.rows[0],
+      ...(historical ? { shipmentReview: source.requires_review
+        ? await assertHistoricalShipmentReviewMapping(client, source.id, item.item_id) : null } : {}) });
   }
   requireFact(new Set(members.map((member)=>member.physicalShipmentItemId)).size===members.length
     && new Set(members.map((member)=>member.allocation.current_entry_id)).size===members.length,

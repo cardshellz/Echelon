@@ -209,7 +209,8 @@ const historicalFixtureSql = `${dispatchRuntimeFixtureSql}
   ALTER TABLE wms.order_items ADD COLUMN oms_order_line_id bigint, ADD COLUMN quantity integer,
     ADD COLUMN picked_quantity integer, ADD COLUMN fulfilled_quantity integer;
   ALTER TABLE wms.outbound_shipment_items ADD COLUMN split_root_shipment_item_id integer, ADD COLUMN tracking_id text, ADD COLUMN commercial_requested_qty integer;
-  ALTER TABLE wms.outbound_shipments ADD COLUMN external_fulfillment_id text, ADD COLUMN tracking_number text;
+  ALTER TABLE wms.outbound_shipments ADD COLUMN external_fulfillment_id text, ADD COLUMN tracking_number text,
+    ADD COLUMN review_reason text, ADD COLUMN shipping_engine text, ADD COLUMN shipstation_order_id integer, ADD COLUMN engine_order_ref text;
   ALTER TABLE wms.physical_shipments ADD COLUMN provider text, ADD COLUMN provider_physical_shipment_id text, ADD COLUMN tracking_number text;
   ALTER TABLE wms.physical_shipment_items ADD COLUMN shipment_request_item_id bigint;
   ALTER TABLE inventory.inventory_transactions ADD COLUMN voided_at timestamptz;
@@ -393,7 +394,9 @@ await real.query(migration);
         ALTER TABLE wms.orders ADD COLUMN IF NOT EXISTS cancelled_at timestamp, ADD COLUMN IF NOT EXISTS order_edit_operation_id uuid, ADD COLUMN IF NOT EXISTS source_table_id text;
         ALTER TABLE wms.outbound_shipments ADD COLUMN IF NOT EXISTS shipment_purpose text DEFAULT 'customer_fulfillment',
           ADD COLUMN IF NOT EXISTS replaces_shipment_id integer,ADD COLUMN IF NOT EXISTS cancelled_at timestamp,ADD COLUMN IF NOT EXISTS voided_at timestamp,
-          ADD COLUMN IF NOT EXISTS external_fulfillment_id text,ADD COLUMN IF NOT EXISTS tracking_number text;
+          ADD COLUMN IF NOT EXISTS external_fulfillment_id text,ADD COLUMN IF NOT EXISTS tracking_number text,
+          ADD COLUMN IF NOT EXISTS review_reason text,ADD COLUMN IF NOT EXISTS shipping_engine text,
+          ADD COLUMN IF NOT EXISTS shipstation_order_id integer,ADD COLUMN IF NOT EXISTS engine_order_ref text;
         ALTER TABLE wms.outbound_shipments ALTER COLUMN status SET DEFAULT 'shipped';
         ALTER TABLE wms.outbound_shipment_items ADD COLUMN IF NOT EXISTS provider_membership_state text DEFAULT 'authoritative',
           ADD COLUMN IF NOT EXISTS split_root_shipment_item_id integer,ADD COLUMN IF NOT EXISTS tracking_id text,ADD COLUMN IF NOT EXISTS commercial_requested_qty integer;
@@ -455,6 +458,7 @@ await real.query(migration);
       `);
       await sealDropshipMapping(real, 2, 105, "FUTURE");
       await partitionFixture(true,real);
+      await flagHistoricalSource("shipstation_duplicate_order_key_repaired",90,real);
       const reviewedTool = createHistoricalDispatchTool(real);
       const ready = await reviewedTool.run(flags);
       if(!("reviewHash" in ready)) throw new Error("Expected preview");
@@ -613,6 +617,63 @@ await real.query(migration);
     const before=await snapshot();
     await expect(normalDispatch({...request(),quantity:"1"})).rejects.toMatchObject({code:"WMS_DISPATCH_SPLIT_SIBLING_PENDING"});
     expect(await snapshot()).toEqual(before); expect(hook).not.toHaveBeenCalled();
+  });
+  async function flagHistoricalSource(reason: string, shipmentId = 90, targetPool = pool) {
+    await targetPool.query(`UPDATE wms.outbound_shipments SET requires_review=true,review_reason=$1,
+      shipping_engine='shipstation',shipstation_order_id=998,engine_order_ref='998',
+      external_fulfillment_id='shipstation_shipment:12345',tracking_number='TRACK1' WHERE id=$2;
+      `, [reason,shipmentId]);
+    await targetPool.query("UPDATE wms.outbound_shipment_items SET tracking_id='12345' WHERE shipment_id=$1",[shipmentId]);
+  }
+  it.each([
+    "shipstation_duplicate_order_key_repaired",
+    "shipstation_push_retry_exhausted",
+    'could not obtain lock on row in relation "cutover_admission_fence"',
+  ])("settles known historical review reason %s without clearing the flag or changing ordinary admission",async(reason)=>{
+    await allocation(); await flagHistoricalSource(reason);
+    const before=await snapshot();
+    const headerBefore=(await pool.query("SELECT * FROM wms.outbound_shipments WHERE id=90")).rows;
+    await expect(normalDispatch()).rejects.toMatchObject({code:"WMS_DISPATCH_NOT_AUTHORIZED"});
+    const result=await preview(); expect(await snapshot()).toEqual(before);
+    expect(result.plan).toMatchObject({quantity:"5",physicalOnHandDelta:"0",reservedQuantityDelta:"0",createsPick:false,createsCogs:false});
+    await execute(result.reviewHash);
+    expect((await pool.query("SELECT * FROM wms.outbound_shipments WHERE id=90")).rows).toEqual(headerBefore);
+    const after=await snapshot(); expect(after[3]).toEqual(before[3]);
+    expect((await pool.query("SELECT variant_qty,reserved_qty,picked_qty FROM inventory.inventory_levels WHERE id=60")).rows)
+      .toEqual([{variant_qty:10,reserved_qty:4,picked_qty:3}]);
+    expect((await pool.query("SELECT count(*)::int AS count FROM inventory.availability_claim_dispatch_receipts")).rows).toEqual([{count:1}]);
+  });
+  it.each([
+    ["unrelated flag","UPDATE wms.outbound_shipments SET review_reason='physical_shipment_exceeds_current_line_authority'","WMS_DISPATCH_HISTORICAL_REVIEW_UNPROVEN"],
+    ["wrong provider order","UPDATE wms.outbound_shipments SET engine_order_ref='997'","WMS_DISPATCH_HISTORICAL_REVIEW_UNPROVEN"],
+    ["wrong provider shipment","UPDATE wms.outbound_shipments SET external_fulfillment_id='shipstation_shipment:12346'","WMS_DISPATCH_HISTORICAL_REVIEW_UNPROVEN"],
+    ["wrong source tracking identity","UPDATE wms.outbound_shipment_items SET tracking_id='12346'","WMS_DISPATCH_HISTORICAL_REVIEW_UNPROVEN"],
+    ["wrong tracking number","UPDATE wms.outbound_shipments SET tracking_number='OTHER'","WMS_DISPATCH_HISTORICAL_REVIEW_UNPROVEN"],
+    ["label only","UPDATE wms.carrier_tracking_events SET dispatch_evidence='not_confirmed'","WMS_DISPATCH_CARRIER_PROOF_REQUIRED"],
+    ["actual hold","UPDATE wms.outbound_shipments SET held=true","WMS_DISPATCH_HELD"],
+    ["actual partial order","UPDATE oms.oms_order_lines SET fulfillment_status='partial'","HISTORICAL_DISPATCH_COMMERCIAL_CONFLICT"],
+  ])("keeps the flagged historical source untouched on %s",async(_name,sql,code)=>{
+    await allocation(); await flagHistoricalSource("shipstation_duplicate_order_key_repaired"); await pool.query(sql);
+    const before=await snapshot(); await expect(preview()).rejects.toMatchObject({code});
+    expect(await snapshot()).toEqual(before); expect(hook).not.toHaveBeenCalled();
+  });
+  it("hash-fences a changed historical review reason and provider mapping",async()=>{
+    await allocation(); await flagHistoricalSource("shipstation_duplicate_order_key_repaired");
+    const result=await preview(); await flagHistoricalSource("shipstation_push_retry_exhausted");
+    const before=await snapshot();await expect(execute(result.reviewHash)).rejects.toMatchObject({code:"CLAIM_DISPATCH_REVIEW_CHANGED"});
+    expect(await snapshot()).toEqual(before); expect(hook).not.toHaveBeenCalled();
+    const refreshed=await preview();
+    await pool.query("UPDATE wms.outbound_shipments SET engine_order_ref='999',shipstation_order_id=999");
+    await expect(execute(refreshed.reviewHash)).rejects.toMatchObject({code:"CLAIM_DISPATCH_REVIEW_CHANGED"});
+    expect(await snapshot()).toEqual(before);
+  });
+  it("checks the flagged retained split while leaving the existing child receipts and review flags intact",async()=>{
+    await partitionFixture();await flagHistoricalSource("shipstation_duplicate_order_key_repaired");
+    const headerBefore=(await pool.query("SELECT * FROM wms.outbound_shipments ORDER BY id")).rows;
+    const result=await preview(); expect(result.plan.quantity).toBe("1");
+    await execute(result.reviewHash);
+    expect((await pool.query("SELECT * FROM wms.outbound_shipments ORDER BY id")).rows).toEqual(headerBefore);
+    expect((await pool.query("SELECT count(*)::int AS count FROM inventory.availability_claim_dispatch_receipts")).rows).toEqual([{count:3}]);
   });
   it("whole-source historical application-failed command can prove carrier without pretending application succeeded", async () => {
     await allocation();
