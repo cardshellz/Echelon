@@ -111,11 +111,36 @@ publication or selection work despite zero on-hand/reserved delta. Historical
 apply specifically refuses that effect: if the planner would enqueue/supersede
 a desired row, or encounters blocked selection work, it raises
 HISTORICAL_DISPATCH_PUBLICATION_WORK_REQUIRED and rolls back custody, receipt
-and publication together. Resolve publication through its own owner first;
-no bypass or override is available. A busy target similarly refuses the
+and publication together. Resolve publication through its own owner first or separately review the
+explicit publication-neutral custody policy below. A busy target similarly refuses the
 whole transaction. The original carrier review status remains separate:
 never replay or mark it succeeded merely to settle picked custody.
 
+## Explicit publication-neutral historical custody mode
+
+When a pre-existing channel mapping or stale desired revision prevents the
+default strict historical hook from completing, an operator may separately
+review the exact historical source using `--custody-only` on both dry-run and
+execute. The policy is bound into the review hash. This does not waive any
+source, commercial, carrier, picked lineage, lot, cost or receipt checks.
+
+In the actual owner transaction the canonical publication planner evaluates
+the full product before and after settlement, including every target's
+underlying ATP, policy, mapping, warehouse and blocked-row evidence, the
+resulting publishable intents and blocked scopes. Both calls are dry runs with
+an enqueue callback that throws. The repository also verifies the scoped
+outbox and publication-selection work fingerprints are unchanged. Any
+difference rolls back the entire transaction. No desired revision, new
+selection work, provider call or provider mapping change is permitted.
+The audit event identifies the exact source and hashes the equal projection
+and durable work; it is pending until transaction commit, so verify the
+settlement receipt and ledger independently.
+
+This explicit mode is only for settling already-deducted picked custody.
+It never authorizes an unpicked reservation release, inventory adjustment,
+replayed pick, or repair to a channel listing. The pre-existing publication
+defect remains visible to its owner. Normal shipping and the default
+historical strict coalescing policy remain unchanged.
 ## Exact retained-root split partition
 
 A proven legacy split mutation already created distinct current source IDs.

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { assertNoOpenPickCorrectionPg } from "../../wms/pick-corrections-and-holds.api";
 import type { Pool, PoolClient } from "pg";
 import { canonicalJson } from "@shared/utils/canonical-json";
+import { prepareHistoricalCustodyPublicationFence } from "./inventory-availability-dispatch-publication";
 import {
   canonicalClaimDispatchCommandSchema, canonicalClaimDispatchReceiptSchema,
   type CanonicalClaimDispatchCommand, type CanonicalClaimDispatchEvidence,
@@ -57,7 +58,11 @@ async function exactlyOne(client: PoolClient, sql: string, values: unknown[]): P
 export type ReviewedCanonicalDispatchProof = (client: PoolClient, plan: CanonicalClaimDispatchPlan, locked: boolean) => Promise<unknown>;
 type PreparedReview = { command: CanonicalClaimDispatchCommand; source: Omit<CanonicalClaimDispatchEvidence["source"], "dispatchedQuantity"> | null };
 
-function reviewHash(plan: CanonicalClaimDispatchPlan, proof: unknown): string {
+export type HistoricalDispatchPublicationPolicy = "prove_no_exposure_change";
+function reviewHash(plan: CanonicalClaimDispatchPlan, proof: unknown, policy?: HistoricalDispatchPublicationPolicy): string {
+  if (policy === "prove_no_exposure_change") {
+    return digest({ contract: "reviewed_historical_dispatch_v1", planHash: canonicalClaimDispatchPlanHash(plan), proof, publicationPolicy: policy });
+  }
   return digest({ contract: "reviewed_historical_dispatch_v1", planHash: canonicalClaimDispatchPlanHash(plan), proof });
 }
 
@@ -79,6 +84,7 @@ export class PostgresCanonicalClaimDispatchRepository implements CanonicalClaimD
   async previewPrepared(
     prepare: (client: PoolClient) => Promise<PreparedReview>,
     proof: ReviewedCanonicalDispatchProof,
+    publicationPolicy?: HistoricalDispatchPublicationPolicy,
   ): Promise<{ status: "ready"; plan: CanonicalClaimDispatchPlan; reviewHash: string }
     | { status: "already_dispatched"; receipt: CanonicalClaimDispatchReceipt }> {
     const client = await this.connectionPool.connect();
@@ -97,7 +103,7 @@ export class PostgresCanonicalClaimDispatchRepository implements CanonicalClaimD
       }
       const plan = planCanonicalClaimDispatch(command, await loadEvidence(client, command, source, this.inventoryWriter, false));
       await this.inventoryWriter.previewPickedResources({ client, plan });
-      return { status: "ready", plan, reviewHash: reviewHash(plan, await proof(client, plan, false)) };
+      return { status: "ready", plan, reviewHash: reviewHash(plan, await proof(client, plan, false), publicationPolicy) };
     } finally {
       if (began) {
         try { await client.query("ROLLBACK"); }
@@ -114,7 +120,7 @@ export class PostgresCanonicalClaimDispatchRepository implements CanonicalClaimD
    */
   async dispatchPrepared(
     prepareCommand: (client: PoolClient) => Promise<CanonicalClaimDispatchCommand>,
-    review?: { expectedHash: string; proof: ReviewedCanonicalDispatchProof },
+    review?: { expectedHash: string; proof: ReviewedCanonicalDispatchProof; publicationPolicy?: HistoricalDispatchPublicationPolicy },
   ): Promise<CanonicalClaimDispatchReceipt> {
     const clockValue = this.clock();
     if (!(clockValue instanceof Date) || Number.isNaN(clockValue.getTime())) {
@@ -144,11 +150,16 @@ export class PostgresCanonicalClaimDispatchRepository implements CanonicalClaimD
         const evidence = await loadEvidence(client, command, source, this.inventoryWriter);
         const plan = planCanonicalClaimDispatch(command, evidence);
         if (review) {
-          const actual = reviewHash(plan, await review.proof(client, plan, true));
+          const actual = reviewHash(plan, await review.proof(client, plan, true), review.publicationPolicy);
           if (!/^[a-f0-9]{64}$/.test(review.expectedHash) || actual !== review.expectedHash) {
             fail("CLAIM_DISPATCH_REVIEW_CHANGED", "Reviewed historical source or exact planned custody changed; preview again.");
           }
         }
+        // Only an explicit hash-bound reviewed historical policy can use
+        // the before/after publication equivalence fence. Ordinary dispatch
+        // and the default historical strict publication hook are unchanged.
+        const verifyPublicationUnchanged = review?.publicationPolicy === "prove_no_exposure_change"
+          ? await prepareHistoricalCustodyPublicationFence(client, command.productVariantId, command.sourceShipmentItemId) : null;
         const mutation = await this.inventoryWriter.dispatchPickedResources({ client, plan, occurredAt });
         if (mutation.quantity !== command.quantity || mutation.physicalOnHandDelta !== "0"
           || mutation.reservedQuantityDelta !== "0" || mutation.pickedQuantityDelta !== `-${command.quantity}`
@@ -162,7 +173,8 @@ export class PostgresCanonicalClaimDispatchRepository implements CanonicalClaimD
           plan, occurredAt: occurredAt.toISOString(),
         });
         await persistJournal(client, receipt, mutation.inventoryTransactionId, evidence.claim.status);
-        await this.beforeCommit({ client, receipt: structuredClone(receipt), inventoryTransactionId: mutation.inventoryTransactionId });
+        if (verifyPublicationUnchanged) await verifyPublicationUnchanged();
+        else await this.beforeCommit({ client, receipt: structuredClone(receipt), inventoryTransactionId: mutation.inventoryTransactionId });
         await client.query("COMMIT"); began = false;
         return receipt;
       } catch (error) {

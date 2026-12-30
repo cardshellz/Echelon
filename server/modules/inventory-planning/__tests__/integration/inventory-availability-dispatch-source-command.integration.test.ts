@@ -8,6 +8,7 @@ import { cutoverCompositionBaseSql } from "../fixtures/inventory-cutover-composi
 import { installWalmartPublicationInventoryFixture, activateWalmartPublicationInventoryFixture } from "../fixtures/walmart-publication-inventory.fixture";
 import { installPublicationSelectionWorkFixture } from "../fixtures/publication-selection-work.fixture";
 import { createAuthorityAwareInventoryPublicationService } from "../../infrastructure/inventory-availability-runtime-publication.repository";
+import { prepareHistoricalCustodyPublicationFence } from "../../infrastructure/inventory-availability-dispatch-publication";
 import { sealDropshipMapping } from "../fixtures/dropship-ebay-stock.fixture";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CanonicalClaimDispatchBeforeCommit } from "../../application/inventory-availability-dispatch.port";
@@ -382,7 +383,7 @@ describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owne
       INSERT INTO oms.channel_fulfillment_push_items VALUES(1401,1400,703,800,1);
       INSERT INTO oms.package_allocation_commercial_fulfillment_activations VALUES(1402,202,1400);`);
   }
-  it("settles an exact retained split root using the real transactional publication planner and no new provider work", async () => {
+  it.each(["strict","custody-only-stale-desired","custody-only-blocked-mapping"])("settles an exact retained split root with no new provider work (%s)", async (mode) => {
     const db = await createInventoryCutoverTestDatabase(databaseUrl, disposable, cutoverCompositionBaseSql);
     const real = db.pool;
     try {
@@ -462,7 +463,7 @@ await real.query(migration);
       const reviewedTool = createHistoricalDispatchTool(real);
       const ready = await reviewedTool.run(flags);
       if(!("reviewHash" in ready)) throw new Error("Expected preview");
-      const apply = () => reviewedTool.run({...flags, mode:"execute",reviewHash:ready.reviewHash});
+      let apply = () => reviewedTool.run({...flags, mode:"execute",reviewHash:ready.reviewHash});
       const state = async () => Promise.all(["inventory.inventory_levels","inventory.inventory_lots","oms.order_item_costs","inventory.availability_claim_dispatch_receipts",
         "inventory.inventory_transactions","inventory.inventory_publication_outbox","inventory.publication_selection_work",
         "inventory.availability_claim_lines","inventory.availability_claim_resources","inventory.availability_claim_lot_allocations",
@@ -484,8 +485,47 @@ await real.query(migration);
       const drifted = await state();
       await expect(apply()).rejects.toMatchObject({code:"HISTORICAL_DISPATCH_PUBLICATION_WORK_REQUIRED"});
       expect(await state()).toEqual(drifted);
-      // Reconcile the separately drifted sibling in the disposable fixture.
-      await real.query("UPDATE inventory.inventory_levels SET variant_qty=variant_qty-1 WHERE id=10; UPDATE inventory.inventory_lots SET qty_on_hand=qty_on_hand-1 WHERE id=4");
+      if (mode!=="strict") {
+        // A real ATP change AFTER capturing the projection must roll back.
+        const client=await real.connect();
+        try {
+          await client.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
+          const check=await prepareHistoricalCustodyPublicationFence(client,105);
+          await client.query("UPDATE inventory.inventory_levels SET variant_qty=variant_qty+1 WHERE id=10; UPDATE inventory.inventory_lots SET qty_on_hand=qty_on_hand+1 WHERE id=4");
+          await expect(check()).rejects.toMatchObject({code:"HISTORICAL_DISPATCH_EXPOSURE_CHANGED"});
+        } finally { await client.query("ROLLBACK"); client.release(); }
+        expect(await state()).toEqual(drifted);
+        if (mode==="custody-only-blocked-mapping") {
+          await real.query("UPDATE inventory.publication_variant_mapping_heads SET active_mapping_id=NULL,revision=revision+1 WHERE publication_target_id=2 AND product_variant_id=105");
+          const blocked=await createAuthorityAwareInventoryPublicationService(real).publishProduct({productId:20,dryRun:true,triggeredBy:"fixture",blockedTargets:"isolate"},async()=>null);
+          expect(blocked.authority).toBe("canonical");
+          if(blocked.authority!=="canonical") throw new Error("Expected canonical");
+          expect(blocked.publication.blockedTargets).toEqual(expect.arrayContaining([expect.objectContaining({errorCode:"CANONICAL_PUBLICATION_MAPPING_MISSING"})]));
+          const blockedBefore=await state();
+          const blockedTx=await real.connect();
+          try {
+            await blockedTx.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
+            const check=await prepareHistoricalCustodyPublicationFence(blockedTx,105);
+            await blockedTx.query("UPDATE inventory.inventory_levels SET variant_qty=variant_qty+1 WHERE id=60; UPDATE inventory.inventory_lots SET qty_on_hand=qty_on_hand+1 WHERE id=401");
+            await expect(check()).rejects.toMatchObject({code:"HISTORICAL_DISPATCH_EXPOSURE_CHANGED"});
+          } finally { await blockedTx.query("ROLLBACK"); blockedTx.release(); }
+          expect(await state()).toEqual(blockedBefore);
+        }
+        const policyBefore=await state();
+        await expect(reviewedTool.run({...flags,custodyOnly:true,mode:"execute",reviewHash:ready.reviewHash})).rejects.toMatchObject({code:"CLAIM_DISPATCH_REVIEW_CHANGED"});
+        const reviewed=await reviewedTool.run({...flags,custodyOnly:true});
+        if(!("reviewHash" in reviewed))throw new Error("Expected custody-only preview");
+        expect(reviewed.reviewHash).not.toBe(ready.reviewHash);
+        expect(await state()).toEqual(policyBefore);
+        await expect(reviewedTool.run({...flags,mode:"execute",reviewHash:reviewed.reviewHash})).rejects.toMatchObject({code:"CLAIM_DISPATCH_REVIEW_CHANGED"});
+        expect(await state()).toEqual(policyBefore);
+        // Existing drift/blocker remains an independent publication-owner
+        // issue. The explicit proof mode must not enqueue work for it.
+        apply=()=>reviewedTool.run({...flags,custodyOnly:true,mode:"execute",reviewHash:reviewed.reviewHash});
+      } else {
+        // Reconcile the separately drifted sibling in the disposable fixture.
+        await real.query("UPDATE inventory.inventory_levels SET variant_qty=variant_qty-1 WHERE id=10; UPDATE inventory.inventory_lots SET qty_on_hand=qty_on_hand-1 WHERE id=4");
+      }
       const before = await state();
       const done = await apply();
       expect(done).toMatchObject({plan:{quantity:"1",physicalOnHandDelta:"0",reservedQuantityDelta:"0"}});
@@ -789,6 +829,10 @@ describe("historical repair CLI admission", () => {
     ["--execute", "--source-item-id=101", "--actor=a", "--reason=b", "--review-hash=not-reviewed"],
   ].map(args => [args]))("rejects incomplete or ambiguous arguments %j", (args) => {
     expect(() => parseFlags(args)).toThrow();
+  });
+  it("admits custody-only policy only with an exact source review",()=>{
+    expect(()=>parseFlags(["--custody-only"])).toThrow();
+    expect(parseFlags(["--custody-only","--dry-run","--source-item-id=101","--actor=a","--reason=b"])).toMatchObject({custodyOnly:true,mode:"dry-run",sourceItemId:101});
   });
   it("admits only the exact source, actor/reason and review hash for execute", () => {
     expect(parseFlags(["--execute","--source-item-id=101","--actor=a","--reason=b","--review-hash="+"a".repeat(64)]))
