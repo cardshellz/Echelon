@@ -4,7 +4,7 @@ import { WmsCanonicalClaimDispatchSourceOwner } from "../server/modules/wms/cuto
 import { PostgresCanonicalClaimInventoryRepository } from "../server/modules/inventory/canonical-claim-inventory.repository.api";
 import { PostgresCanonicalClaimDispatchRepository, type ReviewedCanonicalDispatchProof } from "../server/modules/inventory-planning/infrastructure/inventory-availability-dispatch.repository";
 import { PostgresCanonicalClaimDispatchSourceCommandResolver } from "../server/modules/inventory-planning/infrastructure/inventory-availability-dispatch-source-command.repository";
-import { publishCanonicalDispatchInsideTransaction } from "../server/modules/inventory-planning/infrastructure/inventory-availability-dispatch-publication";
+import { publishReviewedHistoricalDispatchInsideTransaction } from "../server/modules/inventory-planning/infrastructure/inventory-availability-dispatch-publication";
 import type { CanonicalClaimDispatchBeforeCommit } from "../server/modules/inventory-planning/inventory-availability-dispatch.port.api";
 import { canonicalClaimDispatchSourceRequestSchema, assertCommittedPartitionSiblingDispatchPg } from "../server/modules/inventory-planning/inventory-availability-dispatch-source-command.api";
 import type { Flags } from "./repair-historical-picked-dispatch-cli";
@@ -163,7 +163,7 @@ export function createHistoricalDispatchProof(owner: WmsCanonicalClaimDispatchSo
 }
 
 export function createHistoricalDispatchTool(pool: Pick<Pool, "connect">,
-  beforeCommit: CanonicalClaimDispatchBeforeCommit = publishCanonicalDispatchInsideTransaction) {
+  beforeCommit: CanonicalClaimDispatchBeforeCommit = publishReviewedHistoricalDispatchInsideTransaction) {
   const owner = new WmsCanonicalClaimDispatchSourceOwner(true);
   const resolver = new PostgresCanonicalClaimDispatchSourceCommandResolver(owner);
   const inventory = new PostgresCanonicalClaimInventoryRepository();
@@ -181,8 +181,8 @@ export function createHistoricalDispatchTool(pool: Pick<Pool, "connect">,
         return { ...preview, publicationEffect: {
           mode: "canonical_replan_on_apply",
           physicalOnHandDelta: "0", reservedQuantityDelta: "0",
-          synchronousProviderCall: false, mayEnqueueProviderWork: true,
-          note: "A reviewed apply uses the ordinary transactional publication hook. A stale or blocked desired state can enqueue publication or selection work for the existing provider scheduler.",
+          synchronousProviderCall: false, mayEnqueueProviderWork: false,
+          note: "A reviewed apply runs the ordinary transactional publication planner. Any new or superseded publication, or blocked selection work, causes the entire settlement to roll back; reconcile publication separately before retrying.",
         } };
       }
       if (!flags.reviewHash || !/^[a-f0-9]{64}$/.test(flags.reviewHash)) fail("INVALID_ARGUMENT", "A reviewed hash is required");

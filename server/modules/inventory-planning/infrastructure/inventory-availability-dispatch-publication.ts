@@ -10,11 +10,18 @@ export const publishCanonicalDispatchInsideTransaction: CanonicalClaimDispatchBe
   await publishShipmentProduct(client, receipt.plan.command.productVariantId, "canonical_claim_dispatch");
 };
 
+// Historical cleanup is not authorization to change the provider's inventory.
+// Use the ordinary planner and its per-target locks, then refuse the complete
+// owning transaction if it would create publication or selection work.
+export const publishReviewedHistoricalDispatchInsideTransaction: CanonicalClaimDispatchBeforeCommit = async ({ client, receipt }) => {
+  await publishShipmentProduct(client, receipt.plan.command.productVariantId, "canonical_claim_dispatch", true);
+};
+
 export const publishOperationalShipmentInsideTransaction: OperationalShipmentBeforeCommit = async ({ client, request }) => {
   await publishShipmentProduct(client, request.productVariantId, "canonical_operational_dispatch");
 };
 
-async function publishShipmentProduct(client: InventoryAvailabilityTransactionQueryClient, productVariantId: number, triggeredBy: string): Promise<void> {
+async function publishShipmentProduct(client: InventoryAvailabilityTransactionQueryClient, productVariantId: number, triggeredBy: string, requireNoNewProviderWork = false): Promise<void> {
   const variants = await client.query(
     "SELECT product_id FROM catalog.product_variants WHERE id = $1",
     [productVariantId],
@@ -34,6 +41,11 @@ async function publishShipmentProduct(client: InventoryAvailabilityTransactionQu
     throw new InventoryShipmentRuntimeError("CLAIM_DISPATCH_PUBLICATION_AUTHORITY_INVALID",
       "Canonical dispatch cannot publish through legacy authority.");
   });
+  if (requireNoNewProviderWork && routed.authority === "canonical" &&
+      (routed.publication.enqueuedRows > 0 || (routed.publication.blockedTargets?.length ?? 0) > 0)) {
+    throw new InventoryShipmentRuntimeError("HISTORICAL_DISPATCH_PUBLICATION_WORK_REQUIRED",
+      "Historical settlement would create or supersede provider publication work or require selection review. Reconcile publication separately before retrying this settlement.");
+  }
   if (routed.authority === "canonical" && (routed.publication.blockedTargets?.length ?? 0) > 0) {
     await markPublicationProductChanged(client, productId);
   }

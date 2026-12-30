@@ -9,7 +9,7 @@ import {
   createAuthorityAwareInventoryPublicationService, createTransactionScopedInventoryPublicationService,
 } from "../../infrastructure/inventory-availability-runtime-publication.repository";
 import { PostgresPublicationSelectionWork } from "../../infrastructure/publication-selection-work.repository";
-import { publishOperationalShipmentInsideTransaction } from "../../infrastructure/inventory-availability-dispatch-publication";
+import { publishOperationalShipmentInsideTransaction, publishCanonicalDispatchInsideTransaction, publishReviewedHistoricalDispatchInsideTransaction } from "../../infrastructure/inventory-availability-dispatch-publication";
 import { PostgresInventoryPublicationOutboxRepository } from "../../infrastructure/inventory-publication-outbox.repository";
 import { PostgresQuantityPublicationAdmission } from "../../infrastructure/quantity-publication-admission.repository";
 
@@ -126,6 +126,88 @@ dbDescribe.sequential("row isolation for a Dropship eBay destination, real Postg
     expect(await outbox(VARIANT_B)).toEqual([]);
   });
 
+  it("historical dispatch refuses new or blocked provider work and rolls back the transaction under real target locks", async () => {
+    const evidence = async () => ({
+      outbox: (await database.pool.query("SELECT to_jsonb(o) AS row FROM inventory.inventory_publication_outbox o ORDER BY id")).rows,
+      selection: (await database.pool.query("SELECT to_jsonb(w) AS row FROM inventory.publication_selection_work w ORDER BY product_id")).rows,
+      stock: (await database.pool.query("SELECT id,variant_qty,reserved_qty,picked_qty FROM inventory.inventory_levels ORDER BY id")).rows,
+    });
+    const run = async (strict: boolean) => {
+      const client = await database.pool.connect();
+      try {
+        await client.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
+        // A picked-custody-only mutation cannot change physical on-hand or reservations.
+        await client.query("UPDATE inventory.inventory_levels SET picked_qty=picked_qty+1 WHERE product_variant_id=$1", [F.variantId]);
+        const hook = strict ? publishReviewedHistoricalDispatchInsideTransaction : publishCanonicalDispatchInsideTransaction;
+        await hook({ client, receipt: { plan: { command: { productVariantId: F.variantId } } } } as never);
+        await client.query("COMMIT");
+      } catch (error) { await client.query("ROLLBACK"); throw error; }
+      finally { client.release(); }
+    };
+    // Same desired quantity but blocked sibling selection: do not schedule selection work.
+    const initial = await evidence();
+    await expect(run(true)).rejects.toMatchObject({ code: "HISTORICAL_DISPATCH_PUBLICATION_WORK_REQUIRED" });
+    expect(await evidence()).toEqual(initial);
+
+    // Unrelated pre-existing stock drift can create publication work even though
+    // the historical settlement itself changes neither on-hand nor reservations.
+    await decrementStock(5);
+    const drifted = await evidence();
+    const busy = await database.pool.connect();
+    try {
+      await busy.query("SELECT pg_advisory_lock($1,$2)", [targetId, F.variantId]);
+      await expect(run(true)).rejects.toMatchObject({ code: "INVENTORY_PUBLICATION_TARGET_BUSY" });
+      expect(await evidence()).toEqual(drifted);
+    } finally {
+      await busy.query("SELECT pg_advisory_unlock($1,$2)", [targetId, F.variantId]);
+      busy.release();
+    }
+    await expect(run(true)).rejects.toMatchObject({ code: "HISTORICAL_DISPATCH_PUBLICATION_WORK_REQUIRED" });
+    expect(await evidence()).toEqual(drifted);
+    // Disposable comparison: ordinary dispatch does create durable work.
+    await run(false);
+    expect(await outbox(F.variantId)).toEqual([
+      { desired_revision: "1", desired_quantity: 17, state: "superseded" },
+      { desired_revision: "2", desired_quantity: 12, state: "queued" },
+    ]);
+    const ordinary = await evidence();
+    expect(ordinary.selection).not.toEqual(drifted.selection);
+    expect(ordinary.stock.map(({picked_qty, ...row}) => row)).toEqual(drifted.stock.map(({picked_qty, ...row}) => row));
+  });
+  it("historical hook commits only coalesced clean desired state and refuses a stale desired row with no selection blockers", async () => {
+    await sealDropshipMapping(database.pool, 3, F.variantId, "P5");
+    await sealDropshipMapping(database.pool, targetId, VARIANT_B, "NEW");
+    // Activate B's completed listing identity; no unlinked selected row remains.
+    await database.pool.query(`UPDATE dropship.dropship_vendor_listings SET status='active',external_listing_id='listing-B',external_offer_id='offer-B' WHERE id=2;
+      UPDATE dropship.dropship_listing_push_jobs SET status='completed' WHERE id=2;
+      UPDATE dropship.dropship_listing_push_job_items SET status='completed' WHERE id=2`);
+    const baseline = await createAuthorityAwareInventoryPublicationService(database.pool, { logger: quiet }).publishProduct({
+      productId: F.productId, dryRun: false, triggeredBy: "fixture_clean", blockedTargets: "isolate"
+    }, async () => null);
+    expect(baseline.authority).toBe("canonical");
+    if(baseline.authority !== "canonical") throw new Error("Canonical required");
+    expect(baseline.publication.blockedTargets ?? []).toEqual([]);
+    const snapshot = async () => ({
+      outbox: (await database.pool.query("SELECT to_jsonb(o) AS row FROM inventory.inventory_publication_outbox o ORDER BY id")).rows,
+      selection: (await database.pool.query("SELECT to_jsonb(w) AS row FROM inventory.publication_selection_work w ORDER BY product_id")).rows,
+    });
+    const reviewed = async () => {
+      const client = await database.pool.connect();
+      try {
+        await client.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
+        await publishReviewedHistoricalDispatchInsideTransaction({ client, receipt: {plan:{command:{productVariantId:F.variantId}}} } as never);
+        await client.query("COMMIT");
+      } catch (error) { await client.query("ROLLBACK"); throw error; }
+      finally { client.release(); }
+    };
+    const before = await snapshot();
+    await reviewed();
+    expect(await snapshot()).toEqual(before);
+    await decrementStock(5);
+    const drifted = await snapshot();
+    await expect(reviewed()).rejects.toMatchObject({ code: "HISTORICAL_DISPATCH_PUBLICATION_WORK_REQUIRED" });
+    expect(await snapshot()).toEqual(drifted);
+  });
   // Channels PR1 (PLAN-CH-v3 section 7, owner decision: one unlinked size must not freeze its
   // linked sizes). Each channel destination below sells three sizes of product 20: 101 and 103
   // are linked, 102 is selected but not linked. Every outbox row writes one item absolutely

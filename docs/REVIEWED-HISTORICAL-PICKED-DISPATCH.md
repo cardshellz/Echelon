@@ -90,16 +90,17 @@ all eligibility checks and the hash are recomputed in the actual serializable
 owner transaction, and the existing inventory quantity and receipt writers
 are reused. A changed hash rolls back any inferred source bin as well. An
 exact prior owner receipt replays safely if the scheduler won first. The
-existing publication hook commits durable desired-state evidence in the same
-transaction; it does not call any channel or carrier synchronously. If the
-current product calculation differs from a previously saved desired quantity,
-the ordinary replan may enqueue a revised desired state or selection work even
-though history settlement has zero on-hand/reserved delta. That durable work
-can later trigger a provider publication through the existing scheduler.
-An execution decision must include approval of this ordinary downstream
-effect; never bypass the hook to settle stock or replay/mark the original
-carrier command succeeded. The original review-required carrier status is
-separate from this immutable picked-custody settlement receipt.
+existing publication planner runs inside the same transaction and takes the
+ordinary target/variant locks. It does not call a provider synchronously.
+A changed or stale desired state can cause ordinary dispatch to enqueue new
+publication or selection work despite zero on-hand/reserved delta. Historical
+apply specifically refuses that effect: if the planner would enqueue/supersede
+a desired row, or encounters blocked selection work, it raises
+HISTORICAL_DISPATCH_PUBLICATION_WORK_REQUIRED and rolls back custody, receipt
+and publication together. Resolve publication through its own owner first;
+no bypass or override is available. A busy target similarly refuses the
+whole transaction. The original carrier review status remains separate:
+never replay or mark it succeeded merely to settle picked custody.
 
 ## Exact retained-root split partition
 

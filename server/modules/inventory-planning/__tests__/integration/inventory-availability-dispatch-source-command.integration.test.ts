@@ -223,7 +223,7 @@ describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owne
     pool = database.pool; await pool.query(migration);
   });
   beforeEach(async () => {
-    hook.mockClear();
+    hook.mockReset().mockImplementation(async () => undefined);
     await pool.query(`TRUNCATE inventory.operational_shipment_dispatch_receipts, wms.package_allocation_source_lines,wms.package_allocation_group_source_lines,
       wms.package_allocation_groups,wms.package_allocation_plans,wms.package_allocation_package_bindings,wms.package_allocation_entries,
       wms.shipping_provider_labels,wms.shipping_provider_label_links,wms.carrier_dispatch_commands,wms.carrier_tracking_events,wms.carrier_tracking_event_matches,
@@ -392,6 +392,18 @@ describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owne
       .toEqual([{variant_qty:10,reserved_qty:4,picked_qty:3}]);
     expect((await snapshot())[3]).toEqual(before[3]); expect(hook).toHaveBeenCalledOnce();
   });
+  it.each(["HISTORICAL_DISPATCH_PUBLICATION_WORK_REQUIRED","INVENTORY_PUBLICATION_TARGET_BUSY"])(
+    "rolls back retained-root owner posting when transactional publication reports %s", async (code) => {
+      await partitionFixture();
+      const before = await snapshot();
+      const result = await preview();
+      hook.mockRejectedValue(Object.assign(new Error("publication admission refused"), {code}));
+      await expect(execute(result.reviewHash)).rejects.toMatchObject({code});
+      expect(await snapshot()).toEqual(before);
+      expect((await pool.query("SELECT status,last_error_code FROM wms.carrier_dispatch_commands WHERE id=1200")).rows)
+        .toEqual([{status:"review_required",last_error_code:"CARRIER_DISPATCH_APPLICATION_FAILED"}]);
+      expect(hook).toHaveBeenCalledTimes(code === "INVENTORY_PUBLICATION_TARGET_BUSY" ? 3 : 1);
+    });
   it.each([
     ["wrong root tracking","UPDATE wms.outbound_shipment_items SET tracking_id='12346' WHERE id=101","WMS_DISPATCH_SPLIT_SOURCE_CONFLICT"],
     ["wrong header tracking","UPDATE wms.outbound_shipments SET tracking_number='WRONG' WHERE id=90","WMS_DISPATCH_SPLIT_IDENTITY_CHANGED"],
@@ -448,7 +460,7 @@ describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owne
       expect(preview.error).toBeUndefined(); expect(preview.status).toBe(0);
       expect(JSON.parse(preview.stdout)).toMatchObject({ status: "ready", plan: {quantity:"1", command:{physicalShipmentItemId:"703"}},
         publicationEffect: {mode: "canonical_replan_on_apply", physicalOnHandDelta:"0",reservedQuantityDelta:"0",
-          synchronousProviderCall:false,mayEnqueueProviderWork:true} });
+          synchronousProviderCall:false,mayEnqueueProviderWork:false} });
       expect(await snapshot()).toEqual(before);
       await pool.query("UPDATE wms.orders SET on_hold=1");
       const blockedBefore = await snapshot();
