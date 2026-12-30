@@ -450,6 +450,14 @@ suite.sequential("canonical picker case conversions with active quantity authori
         ADD COLUMN IF NOT EXISTS replaces_shipment_id integer, ADD COLUMN IF NOT EXISTS cancelled_at timestamptz,
         ADD COLUMN IF NOT EXISTS voided_at timestamptz;
       ALTER TABLE wms.outbound_shipment_items ADD COLUMN IF NOT EXISTS provider_membership_state text DEFAULT 'authoritative';
+      ALTER TABLE wms.physical_shipment_items ADD COLUMN IF NOT EXISTS label_replacement_source_item_id integer;
+      -- Ordinary source with no allocated physical rows still queries the actual
+      -- allocation provenance read shape; these relations are empty in this
+      -- quantity-ledger test (the dedicated dispatch suite seeds allocation facts).
+      CREATE TABLE IF NOT EXISTS wms.package_allocation_source_lines(id bigint PRIMARY KEY,source_wms_shipment_item_id integer);
+      CREATE TABLE IF NOT EXISTS wms.package_allocation_group_source_lines(package_allocation_group_id bigint,package_allocation_source_line_id bigint PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS wms.package_allocation_plans(id bigint PRIMARY KEY,package_allocation_group_id bigint);
+      CREATE TABLE IF NOT EXISTS wms.package_allocation_entries(id bigint PRIMARY KEY,package_allocation_plan_id bigint,package_allocation_source_line_id bigint);
       INSERT INTO wms.outbound_shipments(id,order_id,status,held,requires_review,shipment_purpose)
         VALUES(31,3,'shipped',false,false,'customer_fulfillment');
       INSERT INTO wms.outbound_shipment_items(id,shipment_id,order_item_id,product_variant_id,qty,from_location_id,shipment_item_purpose,provider_membership_state)
