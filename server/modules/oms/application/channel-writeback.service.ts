@@ -325,8 +325,10 @@ function countValue(value: unknown): number {
 async function readChannelWritebackHealth(
   db: any,
   options: { windowDays?: number; sampleLimit?: number; provider?: "shopify" | "ebay" } = {},
-  includeShopifySample = false,
+  projection: "global" | "global_with_shopify_sample" | "shopify_only" = "global",
 ): Promise<{ health: ChannelWritebackHealth; shopifyExceptions: ChannelWritebackException[] }> {
+  const includeShopifySample = projection === "global_with_shopify_sample";
+  const shopifyOnly = projection === "shopify_only";
   const windowDays = normalizedWindowDays(options.windowDays);
   const sampleLimit = normalizedLimit(options.sampleLimit);
   const cte = shippedChannelShipmentsCte(windowDays, 10, options.provider);
@@ -345,6 +347,7 @@ async function readChannelWritebackHealth(
         COUNT(*) FILTER (WHERE ${missingPredicate()} AND pending_retry)::int AS retrying,
         COUNT(*) FILTER (WHERE ${missingPredicate()} AND dead_retry)::int AS dead
       FROM shipped_channel_shipments
+      ${shopifyOnly ? sql`WHERE provider = 'shopify'` : sql``}
       GROUP BY provider
       ORDER BY provider
       ), missing_projection AS NOT MATERIALIZED (
@@ -372,6 +375,7 @@ async function readChannelWritebackHealth(
         END AS state
       FROM shipped_channel_shipments
       WHERE ${missingPredicate()}
+      ${shopifyOnly ? sql`AND provider = 'shopify'` : sql``}
       ), sample AS (
         SELECT * FROM missing_projection ORDER BY shipped_at ASC, shipment_id ASC LIMIT ${sampleLimit}
       )
@@ -421,6 +425,15 @@ async function readChannelWritebackHealth(
     shopifyExceptions.length !== Math.min(10, byProvider.find(row => row.provider === "shopify")?.missing ?? 0))) {
     throw new Error("Channel writeback health returned incomplete Shopify sample");
   }
+  if (shopifyOnly && (
+    payload.summary.length > 1 || byProvider.length !== payload.summary.length ||
+    byProvider.some(row => row.provider !== "shopify") ||
+    (payload.summary as any[]).some(row => row.missing == null || !Number.isSafeInteger(Number(row.missing)) || Number(row.missing) < 0) ||
+    exceptions.some(row => row.provider !== "shopify") ||
+    exceptions.length !== Math.min(sampleLimit, byProvider[0]?.missing ?? 0)
+  )) {
+    throw new Error("Channel writeback health returned incomplete Shopify projection");
+  }
   return { shopifyExceptions, health: {
     generatedAt: new Date().toISOString(),
     windowDays,
@@ -451,7 +464,7 @@ async function withWritebackDeadline<T>(
   db: any, timeout: "5s" | "15s", operation: "health" | "candidates" | "canonical_health",
   scope: "shopify" | "ebay" | "all", historical: boolean,
   read: (tx: any) => Promise<T>, alreadyReadOnly = false,
-  context?: { caller: "ops_health_shared" | "flow_reconciliation" | "standalone_health"; window_days: number; sample_limit: number; shopify_sample_limit?: number },
+  context?: { caller: "ops_health_shared" | "flow_reconciliation" | "standalone_health"; window_days: number; sample_limit: number; shopify_sample_limit?: number; projection_scope?: "shopify" },
 ): Promise<T> {
   const started = performance.now();
   // These are distinct wall clocks, not PostgreSQL execution/wait statistics.
@@ -505,12 +518,29 @@ export async function getBoundedOpsChannelWritebackHealth(db: any): Promise<{
   shopifyFlow: { count: number; sample: ChannelWritebackException[] };
 }> {
   const view = await withWritebackDeadline(db, "5s", "health", "all", false,
-    tx => readChannelWritebackHealth(tx, { windowDays: 14, sampleLimit: 50 }, true), false,
+    tx => readChannelWritebackHealth(tx, { windowDays: 14, sampleLimit: 50 }, "global_with_shopify_sample"), false,
     { caller: "ops_health_shared", window_days: 14, sample_limit: 50, shopify_sample_limit: 10 });
   return { health: view.health, shopifyFlow: {
     count: view.health.byProvider.find(row => row.provider === "shopify")?.missing ?? 0,
     sample: view.shopifyExceptions,
   } };
+}
+
+/** Standalone flow observes only Shopify. Use the same bounded all-provider
+ * classification shape as Ops Health, then project Shopify in the final
+ * summary/sample (after the materialized classification). On our synthetic
+ * production-shaped fixture, narrowing the initial provider predicate led
+ * PostgreSQL to underestimate the Shopify-heavy cohort and repeat thousands
+ * of index probes.
+ * This returns no eBay or global sample, creates no second read, and leaves
+ * the existing separately bounded canonical/repair observers independent. */
+export async function getBoundedShopifyFlowWritebackHealth(db: any): Promise<{
+  count: number; sample: ChannelWritebackException[];
+}> {
+  const { health } = await withWritebackDeadline(db, "5s", "health", "all", false,
+    tx => readChannelWritebackHealth(tx, { windowDays: 14, sampleLimit: 10 }, "shopify_only"), false,
+    { caller: "flow_reconciliation", window_days: 14, sample_limit: 10, projection_scope: "shopify" });
+  return { count: health.byProvider[0]?.missing ?? 0, sample: health.exceptions };
 }
 
 /** Exact canonical package/order/channel scopes omitted by the legacy

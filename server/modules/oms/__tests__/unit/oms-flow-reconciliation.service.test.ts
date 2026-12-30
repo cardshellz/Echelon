@@ -119,7 +119,7 @@ describe("oms-flow-reconciliation.service", () => {
     expect(db.execute).toHaveBeenCalledTimes(20);
   });
 
-  it("runs the standalone Shopify detector once alongside independent flow reads", async () => {
+  it("runs the standalone Shopify projection once after independent flow reads finish", async () => {
     let inFlight = 0;
     let releaseReads!: () => void;
     const gate = new Promise<void>(resolve => { releaseReads = resolve; });
@@ -130,9 +130,13 @@ describe("oms-flow-reconciliation.service", () => {
       return countRows(0);
     });
     const observation = vi.fn((text: string, params: unknown[]) => {
-      expect(inFlight).toBe(20);
+      expect(inFlight).toBe(0);
+      expect(execute).toHaveBeenCalledTimes(20);
       expect(text).not.toContain("shopify_sample AS");
-      expect(params).toContain("shopify");
+      expect(text).toContain("AND c.provider IN ('shopify', 'ebay')");
+      expect(text).toMatch(/FROM shipped_channel_shipments\s+WHERE provider = 'shopify'/);
+      expect(text).not.toContain("AND c.provider = $");
+      expect(params).not.toContain("shopify");
       expect(params).toContain(14);
       expect(params).toContain(10);
       return { rows: [{
@@ -142,14 +146,52 @@ describe("oms-flow-reconciliation.service", () => {
     });
     const pending = collectOmsFlowReconciliationIssues(withWritebackObserver({ execute }, observation));
     try {
-      await vi.waitFor(() => expect(observation).toHaveBeenCalledOnce(), { timeout: 1000 });
+      await vi.waitFor(() => expect(execute).toHaveBeenCalledTimes(20), { timeout: 1000 });
+      expect(inFlight).toBe(20);
+      expect(observation).not.toHaveBeenCalled();
     } finally {
       releaseReads();
     }
     const issues = await pending;
+    expect(observation).toHaveBeenCalledOnce();
     expect(issues).toContainEqual(expect.objectContaining({
       code: "SHOPIFY_SHIPMENT_FULFILLMENT_NOT_PUSHED", count: 12,
       sample: expect.arrayContaining([{ shipment_id: 1, provider: "shopify", shipped_at: undefined }]),
+    }));
+  });
+
+  it("waits for a failed detector's sibling read before starting the Shopify projection", async () => {
+    let releaseReads!: () => void;
+    const gate = new Promise<void>(resolve => { releaseReads = resolve; });
+    let delayed = false;
+    const execute = vi.fn(async (query: any) => {
+      const text = sqlText(query);
+      if (text.includes("WITH duplicate_line_coverage")) {
+        if (/COUNT\(\*\)::int AS count/.test(text)) throw new Error("synthetic count failed");
+        delayed = true;
+        await gate;
+      }
+      return countRows(0);
+    });
+    const observation = vi.fn(() => ({ rows: [{
+      summary: [{ provider: "shopify", shipped: 1, missing: 1 }],
+      exceptions: [{ provider: "shopify", shipment_id: 1 }],
+    }] }));
+    const pending = collectOmsFlowReconciliationIssues(withWritebackObserver({ execute }, observation));
+    try {
+      await vi.waitFor(() => expect(delayed).toBe(true), { timeout: 1000 });
+      expect(observation).not.toHaveBeenCalled();
+    } finally {
+      releaseReads();
+    }
+    const issues = await pending;
+    expect(observation).toHaveBeenCalledOnce();
+    expect(issues).toContainEqual(expect.objectContaining({
+      code: "SHOPIFY_SHIPMENT_FULFILLMENT_NOT_PUSHED", count: 1,
+    }));
+    expect(issues).toContainEqual(expect.objectContaining({
+      code: FLOW_CHECK_FAILED_CODE, count: 1,
+      sample: [{ check: "WMS_PARTITION_DUPLICATE_LINE_COVERAGE", error: "synthetic count failed" }],
     }));
   });
 
@@ -234,7 +276,7 @@ describe("oms-flow-reconciliation.service", () => {
   });
 
   it("uses canonical package evidence rather than the legacy Shopify id as repair authority", () => {
-    expect(OMS_FLOW_RECONCILIATION_SRC).toContain("getBoundedChannelWritebackHealth");
+    expect(OMS_FLOW_RECONCILIATION_SRC).toContain("getBoundedShopifyFlowWritebackHealth");
     expect(OMS_FLOW_RECONCILIATION_SRC).toContain("findBoundedChannelWritebackCandidates");
     expect(OMS_FLOW_RECONCILIATION_SRC).not.toContain("NULLIF(os.shopify_fulfillment_id, '') IS NULL");
     expect(OMS_FLOW_RECONCILIATION_SRC).not.toContain(
