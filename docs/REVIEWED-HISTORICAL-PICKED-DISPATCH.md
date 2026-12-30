@@ -76,6 +76,20 @@ receipts. Any prior unexplained legacy debit, including a voided debit, or
 operational posting blocks repair. Any old canonical receipt, including a
 different command key, replays rather than debiting again.
 
+A shipment header with a review flag is still blocked on the ordinary carrier
+path. Historical custody-only reconciliation may admit a flagged, terminal
+source only for an exact recognized reason: ShipStation duplicate order key
+repaired, exhausted ShipStation push retries, or the historical
+cutover-admission-fence row lock error. The current ShipStation order/engine
+mapping, source tracking ID, header external physical identity and tracking,
+and the exact physical item/quantity must agree. The existing carrier,
+commercial, full line, current allocation, correction and inventory proofs
+remain required. The flagged mapping and reason are included in the reviewed
+hash, including each flagged partition member. Unknown reasons, stale mapping,
+holds, refunds, active work, and absent carrier evidence remain excluded.
+Settlement does not clear the flag, change shipment or carrier-command state,
+or replay any provider operation; the affected workflow retains its own
+review responsibility.
 Only after separately approving the exact review, use the same source, actor and
 reason and returned hash:
 
