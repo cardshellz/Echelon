@@ -4,6 +4,11 @@ import { spawnSync } from "node:child_process";
 import { buildHistoricalPickedDispatchBundle } from "../../../../../script/server-build-artifacts";
 import { resolve } from "node:path";
 import type { Pool } from "pg";
+import { cutoverCompositionBaseSql } from "../fixtures/inventory-cutover-composition-database.fixture";
+import { installWalmartPublicationInventoryFixture, activateWalmartPublicationInventoryFixture } from "../fixtures/walmart-publication-inventory.fixture";
+import { installPublicationSelectionWorkFixture } from "../fixtures/publication-selection-work.fixture";
+import { createAuthorityAwareInventoryPublicationService } from "../../infrastructure/inventory-availability-runtime-publication.repository";
+import { sealDropshipMapping } from "../fixtures/dropship-ebay-stock.fixture";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CanonicalClaimDispatchBeforeCommit } from "../../application/inventory-availability-dispatch.port";
 import { PostgresCanonicalClaimDispatchRepository } from "../../infrastructure/inventory-availability-dispatch.repository";
@@ -177,6 +182,28 @@ describeDatabase.sequential("canonical source command preparation PostgreSQL", (
   });
 });
 /** Additional historical repair facts are isolated to this fixture. */
+const historicalOmsBaseSql = `
+  CREATE TABLE oms.oms_orders(id bigint PRIMARY KEY,status text,fulfillment_status text,financial_status text DEFAULT 'paid',cancelled_at timestamp,refunded_at timestamp);
+  CREATE TABLE oms.oms_order_lines(id bigint PRIMARY KEY,order_id bigint,product_variant_id integer,fulfillment_status text,
+    authority_fulfillable_quantity integer,cancelled_quantity integer,refunded_quantity integer);
+`;
+const historicalEvidenceSql = `
+  CREATE TABLE wms.package_allocation_groups(id bigint PRIMARY KEY,current_version integer);
+  CREATE TABLE wms.package_allocation_package_bindings(id bigint PRIMARY KEY,package_allocation_group_id bigint,provider text,provider_physical_shipment_id text);
+  CREATE TABLE wms.shipping_provider_labels(id bigint PRIMARY KEY,provider text,provider_label_id text,tracking_number text,
+    label_status text,voided_at timestamptz,label_direction text,normalized_tracking_number text);
+  CREATE TABLE wms.carrier_dispatch_commands(id bigint PRIMARY KEY,shipping_provider_label_id bigint,carrier_tracking_event_id bigint,status text,lease_expires_at timestamptz,lease_owner text,last_error_code text);
+  CREATE TABLE wms.shipping_provider_label_links(shipping_provider_label_id bigint,legacy_wms_shipment_id integer,source text);
+  CREATE TABLE wms.carrier_tracking_events(id bigint PRIMARY KEY,dispatch_evidence text,normalized_tracking_number text);
+  CREATE TABLE wms.carrier_tracking_event_matches(id bigint PRIMARY KEY,carrier_tracking_event_id bigint,shipping_provider_label_id bigint,
+    match_status text,created_at timestamptz);
+
+  CREATE TABLE oms.shopify_label_void_work(id bigint PRIMARY KEY,physical_shipment_id bigint,oms_order_id bigint);
+  CREATE TABLE oms.channel_fulfillment_pushes(id bigint PRIMARY KEY,oms_order_id bigint,push_status text);
+  CREATE TABLE oms.channel_fulfillment_push_items(id bigint PRIMARY KEY,channel_fulfillment_push_id bigint,physical_shipment_item_id bigint,
+    oms_order_line_id bigint,quantity_pushed integer);
+  CREATE TABLE oms.package_allocation_commercial_fulfillment_activations(id bigint PRIMARY KEY,package_allocation_plan_id bigint,channel_fulfillment_push_id bigint);
+`;
 const historicalFixtureSql = `${dispatchRuntimeFixtureSql}
   ALTER TABLE wms.orders ADD COLUMN oms_fulfillment_order_id text, ADD COLUMN source text, ADD COLUMN source_table_id text;
   ALTER TABLE wms.order_items ADD COLUMN oms_order_line_id bigint, ADD COLUMN quantity integer,
@@ -187,24 +214,8 @@ const historicalFixtureSql = `${dispatchRuntimeFixtureSql}
   ALTER TABLE wms.physical_shipment_items ADD COLUMN shipment_request_item_id bigint;
   ALTER TABLE inventory.inventory_transactions ADD COLUMN voided_at timestamptz;
   CREATE TABLE inventory.operational_shipment_dispatch_receipts(id bigint PRIMARY KEY,source_shipment_item_id integer,physical_shipment_item_id bigint);
-  CREATE TABLE wms.package_allocation_groups(id bigint PRIMARY KEY,current_version integer);
-  CREATE TABLE wms.package_allocation_package_bindings(id bigint PRIMARY KEY,package_allocation_group_id bigint,provider text,provider_physical_shipment_id text);
-  CREATE TABLE wms.shipping_provider_labels(id bigint PRIMARY KEY,provider text,provider_label_id text,tracking_number text,
-    label_status text,voided_at timestamptz,label_direction text,normalized_tracking_number text);
-  CREATE TABLE wms.carrier_dispatch_commands(id bigint PRIMARY KEY,shipping_provider_label_id bigint,carrier_tracking_event_id bigint,status text,lease_expires_at timestamptz,lease_owner text,last_error_code text);
-  CREATE TABLE wms.shipping_provider_label_links(shipping_provider_label_id bigint,legacy_wms_shipment_id integer,source text);
-  CREATE TABLE wms.carrier_tracking_events(id bigint PRIMARY KEY,dispatch_evidence text,normalized_tracking_number text);
-  CREATE TABLE wms.carrier_tracking_event_matches(id bigint PRIMARY KEY,carrier_tracking_event_id bigint,shipping_provider_label_id bigint,
-    match_status text,created_at timestamptz);
-  CREATE TABLE oms.oms_orders(id bigint PRIMARY KEY,status text,fulfillment_status text,financial_status text DEFAULT 'paid',cancelled_at timestamp,refunded_at timestamp);
-  CREATE TABLE oms.oms_order_lines(id bigint PRIMARY KEY,order_id bigint,product_variant_id integer,fulfillment_status text,
-    authority_fulfillable_quantity integer,cancelled_quantity integer,refunded_quantity integer);
-  CREATE TABLE oms.shopify_label_void_work(id bigint PRIMARY KEY,physical_shipment_id bigint,oms_order_id bigint);
-  CREATE TABLE oms.channel_fulfillment_pushes(id bigint PRIMARY KEY,oms_order_id bigint,push_status text);
-  CREATE TABLE oms.channel_fulfillment_push_items(id bigint PRIMARY KEY,channel_fulfillment_push_id bigint,physical_shipment_item_id bigint,
-    oms_order_line_id bigint,quantity_pushed integer);
-  CREATE TABLE oms.package_allocation_commercial_fulfillment_activations(id bigint PRIMARY KEY,package_allocation_plan_id bigint,channel_fulfillment_push_id bigint);
-`;
+  ${historicalOmsBaseSql}
+  ${historicalEvidenceSql}`;
 describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owner", () => {
   let database: InventoryCutoverTestDatabase;
   let pool: Pool;
@@ -328,10 +339,10 @@ describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owne
     await expect(normalDispatch()).rejects.toMatchObject({ code });
     expect(await snapshot()).toEqual(before); expect(hook).not.toHaveBeenCalled();
   });
-  async function partitionFixture(settleSecond = true) {
+  async function partitionFixture(settleSecond = true, targetPool = pool) {
     // Post both child receipts before physical allocation materialization, so
     // their immutable physical pointers are NULL, exactly like older history.
-    await pool.query(`UPDATE wms.outbound_shipment_items SET qty=1,tracking_id='12345' WHERE id=101;
+    await targetPool.query(`UPDATE wms.outbound_shipment_items SET qty=1,tracking_id='12345' WHERE id=101;
       UPDATE wms.outbound_shipments SET external_fulfillment_id='shipstation_shipment:12345',tracking_number='TRACK1' WHERE id=90;
       UPDATE wms.outbound_shipment_items SET qty=2,split_root_shipment_item_id=101,tracking_id='12346' WHERE id=102;
       UPDATE wms.outbound_shipments SET external_fulfillment_id='shipstation_shipment:12346',tracking_number='TRACK2' WHERE id=91;
@@ -340,10 +351,10 @@ describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owne
         VALUES(103,92,71,105,2,50,101,'12347');`);
     const owner = new WmsCanonicalClaimDispatchSourceOwner();
     const resolver = new PostgresCanonicalClaimDispatchSourceCommandResolver(owner);
-    const store = new PostgresCanonicalClaimDispatchRepository(pool, owner,new PostgresCanonicalClaimInventoryRepository(),async()=>undefined,()=>DISPATCH_TIME);
+    const store = new PostgresCanonicalClaimDispatchRepository(targetPool, owner,new PostgresCanonicalClaimInventoryRepository(),async()=>undefined,()=>DISPATCH_TIME);
     await store.dispatchPrepared((client)=>resolver.resolve(client,{...request(),sourceShipmentItemId:102,outboundShipmentId:91,quantity:"2"}));
     if(settleSecond) await store.dispatchPrepared((client)=>resolver.resolve(client,{...request(),sourceShipmentItemId:103,outboundShipmentId:92,quantity:"2"}));
-    await pool.query(`INSERT INTO wms.package_allocation_source_lines VALUES(200,101,5,71,105,'customer_fulfillment',NULL,NULL,300);
+    await targetPool.query(`INSERT INTO wms.package_allocation_source_lines VALUES(200,101,5,71,105,'customer_fulfillment',NULL,NULL,300);
       INSERT INTO wms.package_allocation_groups VALUES(201,3);
       INSERT INTO wms.package_allocation_group_source_lines VALUES(201,200);
       INSERT INTO wms.package_allocation_plans VALUES(202,201,1,'proposed'),(205,201,2,'proposed'),(206,201,3,'proposed');
@@ -354,7 +365,7 @@ describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owne
         (224,206,201,200,223,2,'primary_transfer','package',1002,'stable-child2','entry-child2'),
         (234,206,201,200,203,1,'primary_transfer','package',1000,'stable-root','entry-root'),
         (244,206,201,200,213,2,'primary_transfer','package',1001,'stable-child1','entry-child1');
-      INSERT INTO wms.physical_shipments VALUES(710,'shipped','shipstation','12346','TRACK2'),(720,'shipped','shipstation','12347','TRACK3');
+      INSERT INTO wms.physical_shipments(id,status,provider,provider_physical_shipment_id,tracking_number) VALUES(710,'shipped','shipstation','12346','TRACK2'),(720,'shipped','shipstation','12347','TRACK3');
       UPDATE wms.physical_shipment_items SET physical_shipment_id=710,legacy_wms_shipment_item_id=NULL,package_allocation_entry_id=214,
         shipment_request_item_id=300,quantity_shipped=2 WHERE id=701;
       INSERT INTO wms.physical_shipment_items(id,physical_shipment_id,package_allocation_entry_id,shipment_request_item_id,
@@ -370,6 +381,122 @@ describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owne
       INSERT INTO oms.channel_fulfillment_push_items VALUES(1401,1400,703,800,1);
       INSERT INTO oms.package_allocation_commercial_fulfillment_activations VALUES(1402,202,1400);`);
   }
+  it("settles an exact retained split root using the real transactional publication planner and no new provider work", async () => {
+    const db = await createInventoryCutoverTestDatabase(databaseUrl, disposable, cutoverCompositionBaseSql);
+    const real = db.pool;
+    try {
+      await installWalmartPublicationInventoryFixture(real);
+      await activateWalmartPublicationInventoryFixture(real);
+      await installPublicationSelectionWorkFixture(real);
+await real.query(migration);
+      await real.query(`
+        ALTER TABLE wms.orders ADD COLUMN IF NOT EXISTS cancelled_at timestamp, ADD COLUMN IF NOT EXISTS order_edit_operation_id uuid, ADD COLUMN IF NOT EXISTS source_table_id text;
+        ALTER TABLE wms.outbound_shipments ADD COLUMN IF NOT EXISTS shipment_purpose text DEFAULT 'customer_fulfillment',
+          ADD COLUMN IF NOT EXISTS replaces_shipment_id integer,ADD COLUMN IF NOT EXISTS cancelled_at timestamp,ADD COLUMN IF NOT EXISTS voided_at timestamp,
+          ADD COLUMN IF NOT EXISTS external_fulfillment_id text,ADD COLUMN IF NOT EXISTS tracking_number text;
+        ALTER TABLE wms.outbound_shipments ALTER COLUMN status SET DEFAULT 'shipped';
+        ALTER TABLE wms.outbound_shipment_items ADD COLUMN IF NOT EXISTS provider_membership_state text DEFAULT 'authoritative',
+          ADD COLUMN IF NOT EXISTS split_root_shipment_item_id integer,ADD COLUMN IF NOT EXISTS tracking_id text,ADD COLUMN IF NOT EXISTS commercial_requested_qty integer;
+        ALTER TABLE wms.physical_shipments ADD COLUMN IF NOT EXISTS provider text,ADD COLUMN IF NOT EXISTS provider_physical_shipment_id text,ADD COLUMN IF NOT EXISTS tracking_number text;
+        ALTER TABLE wms.physical_shipment_items ADD COLUMN IF NOT EXISTS label_replacement_source_item_id integer,ADD COLUMN IF NOT EXISTS shipment_request_item_id bigint;
+        ALTER TABLE oms.oms_orders ADD COLUMN IF NOT EXISTS fulfillment_status text, ADD COLUMN IF NOT EXISTS financial_status text DEFAULT 'paid',
+          ADD COLUMN IF NOT EXISTS cancelled_at timestamp,ADD COLUMN IF NOT EXISTS refunded_at timestamp;
+        ALTER TABLE oms.oms_order_lines ADD COLUMN IF NOT EXISTS fulfillment_status text,ADD COLUMN IF NOT EXISTS cancelled_quantity integer,ADD COLUMN IF NOT EXISTS refunded_quantity integer;
+        ${historicalEvidenceSql}
+        CREATE TABLE wms.package_allocation_source_lines(id bigint PRIMARY KEY,source_wms_shipment_item_id integer,source_quantity integer,
+          order_item_id integer,product_variant_id integer,shipment_item_purpose text,replacement_for_order_item_id integer,correction_for_shipment_item_id integer,shipment_request_item_id bigint);
+        CREATE TABLE wms.package_allocation_group_source_lines(package_allocation_group_id bigint,package_allocation_source_line_id bigint PRIMARY KEY);
+        CREATE TABLE wms.package_allocation_plans(id bigint PRIMARY KEY,package_allocation_group_id bigint,plan_version integer,outcome text);
+        CREATE TABLE wms.package_allocation_entries(id bigint PRIMARY KEY,package_allocation_plan_id bigint,package_allocation_group_id bigint,
+          package_allocation_source_line_id bigint,package_allocation_package_binding_id bigint,quantity integer,allocation_kind text,target_kind text,shipping_provider_label_id bigint,allocation_key text,entry_key text);
+      `);
+      await real.query(readFileSync("migrations/0703_corrective_picking.sql","utf8"));
+      await real.query(`
+        -- Pre-opening quantity authority, matching the reduced dispatch fixture.
+        CREATE TABLE IF NOT EXISTS inventory.quantity_ledger_opening(singleton_key boolean PRIMARY KEY,command_id bigint NOT NULL);
+        INSERT INTO warehouse.warehouse_locations(id,warehouse_id) VALUES(50,1);
+        INSERT INTO wms.orders(id,warehouse_id,warehouse_status,on_hold,source,oms_fulfillment_order_id) VALUES(70,1,'shipped',0,'oms','900');
+        INSERT INTO wms.order_items(id,order_id,oms_order_line_id,product_id,quantity,picked_quantity,fulfilled_quantity,status,on_hold,requires_shipping)
+          VALUES(71,70,800,105,5,5,5,'completed',false,1);
+        INSERT INTO oms.oms_orders(id,status,fulfillment_status) VALUES(900,'shipped','fulfilled');
+        INSERT INTO oms.oms_order_lines(id,order_id,product_variant_id,fulfillment_status,authority_fulfillable_quantity,cancelled_quantity,refunded_quantity)
+          VALUES(800,900,105,'fulfilled',5,0,0);
+        INSERT INTO wms.outbound_shipments(id,order_id,status) VALUES(90,70,'shipped'),(91,70,'shipped');
+        INSERT INTO wms.outbound_shipment_items(id,shipment_id,order_item_id,product_variant_id,qty,from_location_id) VALUES(101,90,71,105,5,50),(102,91,71,105,5,50);
+        INSERT INTO inventory.inventory_levels(id,warehouse_location_id,product_variant_id,variant_qty,reserved_qty,picked_qty,packed_qty)
+          VALUES(60,50,105,10,4,8,0);
+        INSERT INTO inventory.inventory_lots(id,warehouse_location_id,product_variant_id,qty_on_hand,qty_reserved,qty_picked,status,received_at,unit_cost_mills,po_unit_cost_mills,packaging_cost_mills,landed_cost_mills,total_unit_cost_mills)
+          VALUES(401,50,105,4,1,4,'active',now(),999,999,0,0,999),(402,50,105,6,3,2,'active',now(),888,888,0,0,888),(403,50,105,0,0,2,'active',now(),777,777,0,0,777);
+        INSERT INTO oms.order_item_costs(id,order_id,order_item_id,product_variant_id,inventory_lot_id,qty,unit_cost_cents,total_cost_cents,unit_cost_mills,total_cost_mills,created_at)
+          VALUES(301,70,71,105,401,3,1,3,100,300,NOW()),(302,70,71,105,402,2,2,4,200,400,NOW());
+        INSERT INTO inventory.availability_claims(id,claim_key,order_id,revision,status,plan_status,scope_kind,scope_warehouse_id,
+          activation_run_id,runtime_authority_revision,request_hash,plan_hash,snapshot_fingerprint,request_payload,plan_payload,model_evidence,requested_by,reason,reserved_at)
+          OVERRIDING SYSTEM VALUE SELECT 10,'root',70,1,'active','satisfied','warehouse',1,activation_run_id,revision,repeat('a',64),repeat('a',64),repeat('a',64),
+          '{"requestKey":"root"}',jsonb_build_object('requestKey','root','status','satisfied','snapshotFingerprint',repeat('a',64)),'[]','fixture','historical split',now()
+          FROM inventory.availability_runtime_authority;
+        INSERT INTO inventory.availability_claim_lines(id,claim_id,line_key,order_item_id,target_variant_id,requested_qty,planned_qty,shortfall_qty,picked_target_qty)
+          OVERRIDING SYSTEM VALUE VALUES(20,10,'line',71,105,5,5,0,5);
+        INSERT INTO inventory.availability_claim_resources(id,claim_id,claim_line_id,warehouse_id,warehouse_location_id,inventory_level_id,source_variant_id,claimed_qty,picked_qty)
+          OVERRIDING SYSTEM VALUE VALUES(30,10,20,1,50,60,105,5,5);
+        INSERT INTO inventory.availability_claim_lot_allocations(id,claim_id,claim_resource_id,inventory_lot_id,claimed_qty,picked_qty,unit_cost_mills)
+          OVERRIDING SYSTEM VALUE VALUES(40,10,30,401,3,3,100),(41,10,30,402,2,2,200);
+        INSERT INTO inventory.availability_claim_commands(id,claim_id,order_id,command_type,idempotency_key,request_hash,result_hash,request_payload,result_payload,actor,reason,occurred_at)
+          OVERRIDING SYSTEM VALUE VALUES(100,10,70,'pick','original-pick',repeat('a',64),repeat('a',64),'{}','{}','fixture','original pick',now());
+        INSERT INTO inventory.availability_claim_pick_movements(id,claim_id,claim_line_id,claim_resource_id,claim_lot_allocation_id,inventory_lot_id,command_id,order_item_cost_id,movement_type,quantity,unit_cost_mills,total_cost_mills,occurred_at)
+          OVERRIDING SYSTEM VALUE VALUES(50,10,20,30,40,401,100,301,'pick',3,100,300,now()),(51,10,20,30,41,402,100,302,'pick',2,200,400,now());
+        INSERT INTO wms.physical_shipments(id,status,provider,provider_physical_shipment_id,tracking_number) VALUES(700,'shipped','shipstation','12345','TRACK1');
+        INSERT INTO wms.physical_shipment_items(id,physical_shipment_id,legacy_wms_shipment_item_id,wms_order_item_id,product_variant_id,quantity_shipped)
+          VALUES(701,700,101,71,105,5);
+        INSERT INTO wms.shipping_provider_labels VALUES(1000,'shipstation','12345','TRACK1','active',NULL,'outbound','TRACK1');
+        INSERT INTO wms.carrier_tracking_events VALUES(1100,'confirmed','TRACK1');
+        INSERT INTO wms.carrier_dispatch_commands VALUES(1200,1000,1100,'succeeded',NULL,NULL,NULL);
+        INSERT INTO wms.carrier_tracking_event_matches VALUES(1300,1100,1000,'matched',NOW());
+        INSERT INTO channels.channel_feeds(channel_id,product_variant_id,channel_sku,channel_inventory_item_id) VALUES(36,105,'FUTURE','FUTURE');
+      `);
+      await sealDropshipMapping(real, 2, 105, "FUTURE");
+      await partitionFixture(true,real);
+      const reviewedTool = createHistoricalDispatchTool(real);
+      const ready = await reviewedTool.run(flags);
+      if(!("reviewHash" in ready)) throw new Error("Expected preview");
+      const apply = () => reviewedTool.run({...flags, mode:"execute",reviewHash:ready.reviewHash});
+      const state = async () => Promise.all(["inventory.inventory_levels","inventory.inventory_lots","oms.order_item_costs","inventory.availability_claim_dispatch_receipts",
+        "inventory.inventory_transactions","inventory.inventory_publication_outbox","inventory.publication_selection_work",
+        "inventory.availability_claim_lines","inventory.availability_claim_resources","inventory.availability_claim_lot_allocations",
+        "inventory.availability_claim_commands","inventory.availability_claim_events","wms.carrier_dispatch_commands"].map(async(table)=>
+        (await real.query(`SELECT to_jsonb(row) value FROM ${table} row ORDER BY to_jsonb(row)::text`)).rows));
+      // Seed current positive desired quantities through the actual publication owner.
+      const published = await createAuthorityAwareInventoryPublicationService(real).publishProduct({productId:20,dryRun:false,triggeredBy:"fixture",blockedTargets:"isolate"},async()=>null);
+      expect(published.authority).toBe("canonical");
+      if(published.authority !== "canonical") throw new Error("Expected canonical");
+      expect(published.publication.blockedTargets ?? []).toEqual([]);
+      const initial = await state();
+      const busy = await real.connect();
+      try {
+        await busy.query("SELECT pg_advisory_lock(2,105)");
+        await expect(apply()).rejects.toMatchObject({code:"INVENTORY_PUBLICATION_TARGET_BUSY"});
+        expect(await state()).toEqual(initial);
+      } finally { await busy.query("SELECT pg_advisory_unlock(2,105)"); busy.release(); }
+      await real.query("UPDATE inventory.inventory_levels SET variant_qty=variant_qty+1 WHERE id=10; UPDATE inventory.inventory_lots SET qty_on_hand=qty_on_hand+1 WHERE id=4");
+      const drifted = await state();
+      await expect(apply()).rejects.toMatchObject({code:"HISTORICAL_DISPATCH_PUBLICATION_WORK_REQUIRED"});
+      expect(await state()).toEqual(drifted);
+      // Reconcile the separately drifted sibling in the disposable fixture.
+      await real.query("UPDATE inventory.inventory_levels SET variant_qty=variant_qty-1 WHERE id=10; UPDATE inventory.inventory_lots SET qty_on_hand=qty_on_hand-1 WHERE id=4");
+      const before = await state();
+      const done = await apply();
+      expect(done).toMatchObject({plan:{quantity:"1",physicalOnHandDelta:"0",reservedQuantityDelta:"0"}});
+      const after = await state();
+      expect(after[5]).toEqual(before[5]); expect(after[6]).toEqual(before[6]);
+      expect(after[2]).toEqual(before[2]);
+      expect(await apply()).toEqual(done); expect(await state()).toEqual(after);
+      expect((await real.query("SELECT source_shipment_item_id,physical_shipment_item_id::text,quantity::text FROM inventory.availability_claim_dispatch_receipts ORDER BY source_shipment_item_id")).rows)
+        .toEqual([{source_shipment_item_id:101,physical_shipment_item_id:"703",quantity:"1"},
+          {source_shipment_item_id:102,physical_shipment_item_id:null,quantity:"2"},{source_shipment_item_id:103,physical_shipment_item_id:null,quantity:"2"}]);
+      expect((await real.query("SELECT variant_qty,reserved_qty,picked_qty FROM inventory.inventory_levels WHERE id=60")).rows)
+        .toEqual([{variant_qty:10,reserved_qty:4,picked_qty:3}]);
+      expect((await real.query("SELECT status FROM wms.carrier_dispatch_commands WHERE id=1200")).rows).toEqual([{status:"review_required"}]);
+    } finally { await db.close(); }
+  },60_000);
   it("repairs the retained split root by exact provider identity, never the first physical row or prior child receipts", async () => {
     await partitionFixture();
     const before = await snapshot();
