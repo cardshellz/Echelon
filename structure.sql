@@ -33240,6 +33240,8 @@ CREATE TABLE membership.promotions (
     created_by text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    discount_codes text DEFAULT 'block_on_promo_prices'::text NOT NULL,
+    CONSTRAINT promotions_discount_codes_known CHECK ((discount_codes = ANY (ARRAY['block_when_discounted'::text, 'block_on_promo_prices'::text, 'allow'::text]))),
     CONSTRAINT promotions_ends_time_format CHECK (((ends_time IS NULL) OR (ends_time ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'::text))),
     CONSTRAINT promotions_starts_time_format CHECK (((starts_time IS NULL) OR (starts_time ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'::text))),
     CONSTRAINT promotions_status_known CHECK ((status = ANY (ARRAY['draft'::text, 'scheduled'::text, 'cancelled'::text]))),
@@ -34263,6 +34265,21 @@ ALTER TABLE oms.channel_order_intakes ALTER COLUMN id ADD GENERATED ALWAYS AS ID
     NO MINVALUE
     NO MAXVALUE
     CACHE 1
+);
+
+
+--
+-- Name: channel_writeback_scan_checkpoint; Type: TABLE; Schema: oms; Owner: -
+--
+
+CREATE TABLE oms.channel_writeback_scan_checkpoint (
+    provider text NOT NULL,
+    after_shipment_id integer NOT NULL,
+    through_shipment_id integer NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT channel_writeback_scan_checkpoint_after_shipment_id_check CHECK ((after_shipment_id >= 0)),
+    CONSTRAINT channel_writeback_scan_checkpoint_check CHECK ((through_shipment_id >= after_shipment_id)),
+    CONSTRAINT channel_writeback_scan_checkpoint_provider_check CHECK ((provider = ANY (ARRAY['shopify'::text, 'ebay'::text])))
 );
 
 
@@ -53948,6 +53965,14 @@ ALTER TABLE ONLY oms.channel_order_intakes
 
 ALTER TABLE ONLY oms.channel_order_intakes
     ADD CONSTRAINT channel_order_intakes_provider_external_uidx UNIQUE (provider, external_order_id);
+
+
+--
+-- Name: channel_writeback_scan_checkpoint channel_writeback_scan_checkpoint_pkey; Type: CONSTRAINT; Schema: oms; Owner: -
+--
+
+ALTER TABLE ONLY oms.channel_writeback_scan_checkpoint
+    ADD CONSTRAINT channel_writeback_scan_checkpoint_pkey PRIMARY KEY (provider);
 
 
 --
