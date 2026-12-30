@@ -260,7 +260,8 @@ export function assertNoMissingPickClaimMutation(order: LockedOrder, claim: Pers
 
 /** A stale correction admission may not generate or refresh historical demand. */
 export function assertConfirmedShipmentClaimTarget(order: LockedOrder, confirmedShipmentOrderItemId?: number): void {
-  if (confirmedShipmentOrderItemId !== undefined && !order.missingPickOrderItemIds.includes(confirmedShipmentOrderItemId)) {
+  if (confirmedShipmentOrderItemId !== undefined && (!order.missingPickOrderItemIds.includes(confirmedShipmentOrderItemId)
+    || order.lines.filter(line => line.orderItemId === confirmedShipmentOrderItemId).length !== 1)) {
     throw new InventoryAvailabilityClaimRepositoryError(
       "CONFIRMED_SHIPMENT_PICK_DEMAND_CHANGED",
       "The selected historical pick gap no longer exists. Refresh the original correction before reserving inventory.",
@@ -277,17 +278,19 @@ export function assertConfirmedShipmentClaimTarget(order: LockedOrder, confirmed
  * Caller holds the exact WMS order/item lock.
  */
 export async function assertNoUnreconciledShipmentDebit(
-  client: PoolClient, orderId: number, orderItemId: number,
+  client: PoolClient, orderId: number, orderItemId: number, targetVariantId: number,
 ): Promise<void> {
   const posted = rows(await client.query(`
-    SELECT t.id,t.order_id,t.product_variant_id,t.variant_qty_delta,t.variant_qty_before,t.variant_qty_after,
+    SELECT t.id,t.order_id,t.order_item_id,t.product_variant_id,t.transaction_type,t.variant_qty_delta,t.variant_qty_before,t.variant_qty_after,
       t.reserved_qty_delta,t.source_state,t.target_state,t.reference_type,t.voided_at IS NOT NULL AS voided,
       t.from_location_id,t.shipment_id,t.shipment_item_id,
-      item.product_id AS target_variant_id,item.picked_quantity
+      item.picked_quantity,shipment.status AS shipment_status
     FROM inventory.inventory_transactions t
-    JOIN wms.order_items item ON item.id=t.order_item_id
-    WHERE t.order_item_id=$1 AND t.transaction_type='ship'
-    ORDER BY t.id`, [orderItemId]));
+    CROSS JOIN (SELECT picked_quantity FROM wms.order_items WHERE id=$1 AND order_id=$2) item
+    LEFT JOIN wms.outbound_shipments shipment ON shipment.id=t.shipment_id
+    WHERE (t.order_item_id=$1 OR (t.order_id=$2 AND t.order_item_id IS NULL))
+      AND t.transaction_type IN ('ship','return')
+    ORDER BY t.id`, [orderItemId,orderId]));
   let legacyQty = 0;
   let postedShipmentQty = 0;
   const review = (detail: Record<string, unknown>) => {
@@ -298,7 +301,9 @@ export async function assertNoUnreconciledShipmentDebit(
     );
   };
   for (const row of posted) {
-    if (Number(row.order_id) !== orderId || Number(row.product_variant_id) !== Number(row.target_variant_id) || row.voided)
+    if (Number(row.order_id) !== orderId || Number(row.order_item_id) !== orderItemId
+      || Number(row.product_variant_id) !== targetVariantId || row.voided || row.transaction_type !== "ship"
+      || (row.shipment_id != null && row.shipment_status !== "shipped"))
       review({transactionId:row.id});
     const delta = Number(row.variant_qty_delta);
     if (row.reference_type === "availability_claim_dispatch") {
@@ -311,7 +316,7 @@ export async function assertNoUnreconciledShipmentDebit(
       const quantity = Number(r?.quantity);
       if (receipt.length !== 1 || !Number.isSafeInteger(quantity) || quantity <= 0
         || Number(r.order_id) !== orderId || Number(r.order_item_id) !== orderItemId
-        || Number(r.product_variant_id) !== Number(row.target_variant_id)
+        || Number(r.product_variant_id) !== targetVariantId
         || Number(r.warehouse_location_id) !== Number(row.from_location_id)
         || Number(r.outbound_shipment_id) !== Number(row.shipment_id)
         || Number(r.source_shipment_item_id) !== Number(row.shipment_item_id)) review({transactionId:row.id});

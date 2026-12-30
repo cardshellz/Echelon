@@ -113,7 +113,8 @@ export async function executeClaimOrder(
       assertConfirmedShipmentClaimTarget(lockedOrder, command.confirmedShipmentOrderItemId);
       if (command.confirmedShipmentOrderItemId !== undefined && command.confirmedShipmentCorrection) {
         await lockConfirmedShipmentCorrectionForClaim(client, command.confirmedShipmentOrderItemId, command.actor, command.confirmedShipmentCorrection);
-        await assertNoUnreconciledShipmentDebit(client, command.orderId, command.confirmedShipmentOrderItemId);
+        await assertNoUnreconciledShipmentDebit(client, command.orderId, command.confirmedShipmentOrderItemId,
+          lockedOrder.lines.find(line => line.orderItemId === command.confirmedShipmentOrderItemId)!.targetVariantId);
       }
       if (!orderClaimable(lockedOrder, command.recordConfirmedShipment === true)) {
         const result = await persistNoopCommand(client, command, "claim", requestHash, occurredAt);
@@ -329,7 +330,8 @@ export async function executeReplaceOrderClaim(
       assertConfirmedShipmentClaimTarget(lockedOrder, command.confirmedShipmentOrderItemId);
       if (command.confirmedShipmentOrderItemId !== undefined && command.confirmedShipmentCorrection) {
         await lockConfirmedShipmentCorrectionForClaim(client, command.confirmedShipmentOrderItemId, command.actor, command.confirmedShipmentCorrection);
-        await assertNoUnreconciledShipmentDebit(client, command.orderId, command.confirmedShipmentOrderItemId);
+        await assertNoUnreconciledShipmentDebit(client, command.orderId, command.confirmedShipmentOrderItemId,
+          lockedOrder.lines.find(line => line.orderItemId === command.confirmedShipmentOrderItemId)!.targetVariantId);
       }
       if (pickingAssignmentRevision !== undefined) {
         // The WMS row locked by loadOrder prevents a release/reclaim until the

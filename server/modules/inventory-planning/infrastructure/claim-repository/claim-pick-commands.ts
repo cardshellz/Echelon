@@ -135,7 +135,6 @@ export async function executePickClaimLine(
           command.actor,
           command.wmsProgress.pickCorrectionRevision,
         );
-        await assertNoUnreconciledShipmentDebit(client, order.orderId, command.orderItemId);
       }
       const lockedClaim = await loadClaimById(client, claimId, true);
       if (!lockedClaim || lockedClaim.status !== "active" || lockedClaim.orderId !== preliminaryClaim.orderId) {
@@ -148,6 +147,9 @@ export async function executePickClaimLine(
       let claim = lockedClaim;
       const pickWarehouseId = await requirePickableLocation(client, command.warehouseLocationId, order.warehouseId);
       let line = await loadFulfillmentClaimLine(client, claim.id, command.orderItemId);
+      if (command.wmsProgress?.pickCorrectionId) {
+        await assertNoUnreconciledShipmentDebit(client, order.orderId, command.orderItemId, line.targetVariantId);
+      }
       if (command.wmsProgress) {
         const expectedPicked = BigInt(command.wmsProgress.expectedPickedQuantity);
         const expectedFulfilled = BigInt(command.wmsProgress.expectedFulfilledQuantity ?? 0);

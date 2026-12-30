@@ -355,7 +355,8 @@ export async function executeDisplaceForConfirmedShipment(
 
       assertConfirmedShipmentClaimTarget(recipientOrder, command.orderItemId);
       await lockConfirmedShipmentCorrectionForClaim(client, command.orderItemId, command.actor, command.confirmedShipmentCorrection);
-      await assertNoUnreconciledShipmentDebit(client, command.orderId, command.orderItemId);
+      await assertNoUnreconciledShipmentDebit(client, command.orderId, command.orderItemId,
+        recipientOrder.lines.find(line => line.orderItemId === command.orderItemId)!.targetVariantId);
       assertNoMissingPickClaimMutation(recipientOrder, claim, command.orderItemId);
       // The recipient follows the same rules as a supply refresh.
       if (!await orderDemandMatchesClaim(client, recipientOrder, claim)) {

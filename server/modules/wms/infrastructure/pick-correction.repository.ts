@@ -155,14 +155,31 @@ export async function assertNoOpenPickCorrection(db: CorrectionExecutor, orderIt
     "Shipment inventory is waiting for the picker to resolve its missing pick record.");
 }
 
+/** The provider's immutable package adjustment writer locks these same items.
+ * A void/repartition is not permission to recreate a missing historical pick. */
+async function assertCorrectionPhysicalEvidenceNotAdjusted(client: {
+  query(statement: string, parameters?: any[]): Promise<{ rows?: any[] }>;
+}, physicalShipmentId: string, orderItemId: number): Promise<void> {
+  const items = await client.query(`SELECT id::text FROM wms.physical_shipment_items
+    WHERE physical_shipment_id=$1::bigint AND wms_order_item_id=$2 ORDER BY id FOR UPDATE`,
+    [physicalShipmentId,orderItemId]);
+  if (!items.rows?.length) return; // Older declaration-only records remain subject to the exact debit/lot guard.
+  const adjustments = await client.query(`SELECT physical_shipment_item_id
+    FROM wms.physical_shipment_item_quantity_adjustments
+    WHERE physical_shipment_item_id=ANY($1::bigint[]) LIMIT 1`, [items.rows.map(row=>row.id)]);
+  if (adjustments.rows?.length) throw new PickCorrectionError("CORRECTION_SOURCE_REVIEW_REQUIRED",
+    "The original physical shipment quantity was adjusted. Reconcile its exact source and effective shipment before recording historical inventory.");
+}
+
 export async function lockClaimPickCorrection(client: {
   query(statement: string, parameters?: any[]): Promise<{ rows?: any[] }>;
 }, correctionId: number, orderItemId: number, targetQuantity: number, actor: string, expectedRevision?: number): Promise<void> {
-  const result = await client.query(`SELECT id FROM wms.pick_corrections
-    WHERE id=$1 AND order_item_id=$2 AND state='picking_required' AND declared_quantity >= $3
-      AND assigned_picker_id=$4 AND revision=$5 FOR UPDATE`,
+  const result = await client.query(`SELECT c.id,c.physical_shipment_id::text FROM wms.pick_corrections c JOIN wms.physical_shipments shipment ON shipment.id=c.physical_shipment_id
+    WHERE c.id=$1 AND c.order_item_id=$2 AND c.state='picking_required' AND c.declared_quantity >= $3
+      AND c.assigned_picker_id=$4 AND c.revision=$5 AND shipment.status='shipped' FOR UPDATE OF c,shipment`,
     [correctionId, orderItemId, targetQuantity, actor, expectedRevision ?? null]);
   if (result.rows?.length !== 1) throw new PickCorrectionError("CORRECTION_CHANGED", "Corrective pick authorization changed.");
+  await assertCorrectionPhysicalEvidenceNotAdjusted(client,String(result.rows[0].physical_shipment_id),orderItemId);
 }
 
 /**
@@ -175,15 +192,17 @@ export async function lockConfirmedShipmentCorrectionForClaim(client: {
 }, orderItemId: number, actor: string, evidence: {
   correctionId: number; correctionRevision: number; targetPickedQuantity: number;
 }): Promise<void> {
-  const result = await client.query(`SELECT c.id FROM wms.pick_corrections c JOIN wms.order_items oi ON oi.id=c.order_item_id
+  const result = await client.query(`SELECT c.id,c.physical_shipment_id::text FROM wms.pick_corrections c JOIN wms.order_items oi ON oi.id=c.order_item_id
+    JOIN wms.physical_shipments shipment ON shipment.id=c.physical_shipment_id
     WHERE c.id=$1 AND c.order_item_id=$2 AND c.state='picking_required' AND c.answer='yes'
       AND c.assigned_picker_id=$3 AND c.revision=$4 AND c.declared_quantity=$5
       AND c.declared_quantity<=oi.quantity AND c.declared_quantity<=oi.fulfilled_quantity
-      AND c.declared_quantity>oi.picked_quantity FOR UPDATE OF c`,
+      AND c.declared_quantity>oi.picked_quantity AND shipment.status='shipped' FOR UPDATE OF c,shipment`,
     [evidence.correctionId, orderItemId, actor, evidence.correctionRevision, evidence.targetPickedQuantity]);
   if (result.rows?.length !== 1) {
     throw new PickCorrectionError("CORRECTION_CHANGED", "The original confirmed shipment correction changed. Refresh it before reserving inventory.");
   }
+  await assertCorrectionPhysicalEvidenceNotAdjusted(client,String(result.rows[0].physical_shipment_id),orderItemId);
 }
 
 export async function savePickCorrectionAnswer(db: CorrectionExecutor, id: number,
