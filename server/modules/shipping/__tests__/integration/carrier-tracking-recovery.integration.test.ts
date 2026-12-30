@@ -1,3 +1,4 @@
+import { parseHistoricalCarrierEvidenceFlags, loadHistoricalLabelIdentity } from "../../../../../scripts/review-historical-carrier-evidence";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -29,16 +30,24 @@ const ownerFixture = `
   CREATE SCHEMA oms;
   CREATE TABLE oms.channel_fulfillment_pushes (id BIGINT PRIMARY KEY);
   CREATE SCHEMA wms;
-  CREATE TABLE wms.orders (id INTEGER PRIMARY KEY, order_number TEXT NOT NULL);
+  CREATE TABLE wms.orders (id INTEGER PRIMARY KEY, order_number TEXT NOT NULL, warehouse_status TEXT,
+    on_hold INTEGER DEFAULT 0, order_edit_operation_id TEXT,cancelled_at TIMESTAMPTZ,oms_fulfillment_order_id TEXT);
+  CREATE TABLE oms.oms_orders(id BIGINT PRIMARY KEY, status TEXT,fulfillment_status TEXT,cancelled_at TIMESTAMPTZ,refunded_at TIMESTAMPTZ,financial_status TEXT DEFAULT 'paid');
+  CREATE TABLE oms.shopify_label_void_work(id BIGINT PRIMARY KEY,physical_shipment_id BIGINT,oms_order_id BIGINT);
+  CREATE TABLE oms.oms_order_lines(id BIGINT PRIMARY KEY,order_id BIGINT,product_variant_id INTEGER,fulfillment_status TEXT,cancelled_quantity INTEGER,refunded_quantity INTEGER);
+  CREATE TABLE wms.order_items(id INTEGER PRIMARY KEY,order_id INTEGER,oms_order_line_id BIGINT,quantity INTEGER,picked_quantity INTEGER,fulfilled_quantity INTEGER,status TEXT,on_hold BOOLEAN);
   CREATE TABLE wms.outbound_shipments (
     id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES wms.orders(id), status TEXT NOT NULL
   );
   CREATE TABLE wms.shipment_requests (id BIGINT PRIMARY KEY, wms_order_id INTEGER);
   CREATE TABLE wms.shipping_engine_orders (id BIGINT PRIMARY KEY, shipment_request_id BIGINT);
   CREATE TABLE wms.physical_shipments (
-    id BIGINT PRIMARY KEY, shipment_request_id BIGINT,
-    provider TEXT, provider_physical_shipment_id TEXT
+    id BIGINT PRIMARY KEY, shipment_request_id BIGINT,shipping_engine_order_id BIGINT,
+    provider TEXT, provider_physical_shipment_id TEXT,tracking_number TEXT,status TEXT
   );
+  CREATE TABLE wms.physical_shipment_items(id BIGINT PRIMARY KEY,physical_shipment_id BIGINT,wms_order_item_id INTEGER,product_variant_id INTEGER,
+    quantity_shipped INTEGER,shipment_item_purpose TEXT,replacement_for_order_item_id INTEGER,correction_for_physical_shipment_item_id INTEGER);
+  CREATE TABLE wms.physical_shipment_item_quantity_adjustments(id BIGINT PRIMARY KEY,physical_shipment_item_id BIGINT);
   CREATE TABLE wms.reconciliation_exceptions (id BIGINT PRIMARY KEY, classification TEXT NOT NULL);
 `;
 
@@ -88,7 +97,8 @@ databaseSuite.sequential("carrier tracking recovery PostgreSQL guarantees", () =
   beforeEach(async () => {
     await pool.query(`TRUNCATE wms.carrier_tracking_events, wms.shipping_provider_labels,
       wms.orders RESTART IDENTITY CASCADE;
-      INSERT INTO wms.orders VALUES (1, '#TRACKING-RECOVERY');
+      TRUNCATE oms.shopify_label_void_work,oms.oms_orders,oms.oms_order_lines,wms.order_items,wms.physical_shipment_item_quantity_adjustments,wms.physical_shipment_items,wms.physical_shipments CASCADE;
+      INSERT INTO wms.orders(id,order_number) VALUES (1, '#TRACKING-RECOVERY');
       INSERT INTO wms.outbound_shipments VALUES (1, 1, 'queued');`);
   });
 
@@ -132,6 +142,7 @@ databaseSuite.sequential("carrier tracking recovery PostgreSQL guarantees", () =
     }));
     return {
       getLabelTrackingSnapshot,
+      getTrackingSnapshot,
       service: new CarrierTrackingService({
         repository,
         clock: { now: () => new Date(asOf) },
@@ -161,6 +172,81 @@ databaseSuite.sequential("carrier tracking recovery PostgreSQL guarantees", () =
     };
   }
 
+  async function seedHistoricalCarrierPackage() {
+    const tracking="1234567890";
+    const labelId=await seedLabel(tracking);
+    await pool.query(`UPDATE wms.orders SET warehouse_status='shipped',oms_fulfillment_order_id='100' WHERE id=1;
+      INSERT INTO oms.oms_orders VALUES(100,'shipped','fulfilled',NULL,NULL);
+      INSERT INTO oms.oms_order_lines VALUES(101,100,105,'fulfilled',0,0);
+      INSERT INTO wms.order_items VALUES(1,1,101,1,1,1,'completed',false);
+      INSERT INTO wms.physical_shipments(id,provider,provider_physical_shipment_id,tracking_number,status)
+        VALUES(1,'shipstation','1234567890','1234567890','shipped');
+      INSERT INTO wms.physical_shipment_items VALUES(1,1,1,105,1,'customer_fulfillment',NULL,NULL)`);
+    return {shippingProviderLabelId:labelId,providerLabelId:tracking,carrierCode:"ups",trackingNumber:tracking,operator:"warehouse-audit",reason:"Review confirmed historical carrier evidence"};
+  }
+  it("previews without writes and captures an exact parked review without creating a leasable command",async()=>{
+    const expected=await seedHistoricalCarrierPackage();const test=service();
+    expect(()=>parseHistoricalCarrierEvidenceFlags(["--execute","--label-id=1","--operator=warehouse","--reason=review"])).toThrow();
+    const flags=parseHistoricalCarrierEvidenceFlags(["--dry-run",`--label-id=${expected.shippingProviderLabelId}`,"--operator=warehouse-audit","--reason=Review confirmed historical carrier evidence"]);
+    if(flags.help)throw new Error("Unexpected help");
+    const input=await loadHistoricalLabelIdentity(pool,flags.labelId,flags.operator,flags.reason);
+    expect(input).toEqual(expected);
+    const preview=await test.service.previewHistoricalCarrierEvidence(input);
+    expect(preview).toMatchObject({status:"ready",dispatchEvidence:"confirmed",shippingProviderLabelId:input.shippingProviderLabelId});
+    expect((await pool.query("SELECT count(*)::int AS n FROM wms.carrier_tracking_events")).rows[0].n).toBe(0);
+    expect((await pool.query("SELECT count(*)::int AS n FROM wms.carrier_dispatch_commands")).rows[0].n).toBe(0);
+    await expect(test.service.captureReviewedHistoricalCarrierEvidence(input,"a".repeat(64))).rejects.toMatchObject({code:"HISTORICAL_CARRIER_EVIDENCE_CHANGED"});
+    expect((await pool.query("SELECT count(*)::int AS n FROM wms.carrier_tracking_events")).rows[0].n).toBe(0);
+    const held=await test.service.captureReviewedHistoricalCarrierEvidence(input,preview.reviewHash);
+    expect(held).toMatchObject({status:"review_held",commandInserted:true,eventInserted:true});
+    expect((await pool.query("SELECT status,last_error_code,source FROM wms.carrier_dispatch_commands")).rows)
+      .toEqual([{status:"review_required",last_error_code:"HISTORICAL_CUSTODY_EVIDENCE_ONLY",source:"reviewed_historical_tracking"}]);
+    expect(await repository.claimDispatchCommands(5,now,"test",later(60000))).toEqual([]);
+    expect(await repository.previewReviewedCarrierDispatchCommands(1,null,held.commandId)).toMatchObject({selectedCount:0});
+    const replay=await test.service.captureReviewedHistoricalCarrierEvidence(input,preview.reviewHash);
+    expect(replay).toMatchObject({commandId:held.commandId,commandInserted:false,eventInserted:false});
+    expect((await pool.query("SELECT count(*)::int AS n FROM wms.carrier_dispatch_commands")).rows[0].n).toBe(1);
+    expect(test.getTrackingSnapshot).not.toHaveBeenCalled();
+    await test.service.hydrateShipStationTrackingIdentity(input);
+    expect((await pool.query("SELECT status,last_error_code FROM wms.carrier_dispatch_commands")).rows)
+      .toEqual([{status:"review_required",last_error_code:"HISTORICAL_CUSTODY_EVIDENCE_ONLY"}]);
+    expect(await repository.claimDispatchCommands(5,now,"test",later(60000))).toEqual([]);
+  });
+
+  it.each([
+    ["current warehouse work","UPDATE wms.orders SET warehouse_status='ready'"],
+    ["order reservation not picked","UPDATE wms.order_items SET picked_quantity=0"],
+    ["partial OMS","UPDATE oms.oms_orders SET fulfillment_status='partial'"],
+    ["physical replacement","UPDATE wms.physical_shipment_items SET replacement_for_order_item_id=1"],
+    ["physical adjustment","INSERT INTO wms.physical_shipment_item_quantity_adjustments VALUES(1,1)"],
+    ["financial refund","UPDATE oms.oms_orders SET financial_status='refunded'"],
+    ["label void work","INSERT INTO oms.shopify_label_void_work VALUES(1,1,100)"],
+  ])("refuses to park a command when %s",async(_name,command)=>{
+    const input=await seedHistoricalCarrierPackage();const test=service();const preview=await test.service.previewHistoricalCarrierEvidence(input);
+    await pool.query(command);
+    await expect(test.service.captureReviewedHistoricalCarrierEvidence(input,preview.reviewHash)).rejects.toMatchObject({code:"HISTORICAL_CARRIER_EVIDENCE_SCOPE_UNPROVEN"});
+    expect((await pool.query("SELECT count(*)::int AS n FROM wms.carrier_tracking_events")).rows[0].n).toBe(0);
+    expect((await pool.query("SELECT count(*)::int AS n FROM wms.carrier_dispatch_commands")).rows[0].n).toBe(0);
+  });
+
+  it("accepts an exact physical label link without a request owner and refuses an unrelated unresolved link",async()=>{
+    const input=await seedHistoricalCarrierPackage();const test=service();
+    await pool.query("INSERT INTO wms.shipping_provider_label_links(shipping_provider_label_id,physical_shipment_id,source) VALUES($1,1,'provider_physical_identity')",[input.shippingProviderLabelId]);
+    const preview=await test.service.previewHistoricalCarrierEvidence(input);
+    expect(preview.status).toBe("ready");
+    await pool.query("INSERT INTO wms.physical_shipments(id,provider,provider_physical_shipment_id,tracking_number,status) VALUES(2,'shipstation','999','999','shipped')");
+    await pool.query("INSERT INTO wms.shipping_provider_label_links(shipping_provider_label_id,physical_shipment_id,source) VALUES($1,2,'provider_physical_identity')",[input.shippingProviderLabelId]);
+    await expect(test.service.captureReviewedHistoricalCarrierEvidence(input,preview.reviewHash)).rejects.toMatchObject({code:"HISTORICAL_CARRIER_EVIDENCE_SCOPE_UNPROVEN"});
+    expect((await pool.query("SELECT count(*)::int AS n FROM wms.carrier_dispatch_commands")).rows[0].n).toBe(0);
+  });
+  it("never takes over an existing ordinary pending command",async()=>{
+    const input=await seedHistoricalCarrierPackage();const test=service();const preview=await test.service.previewHistoricalCarrierEvidence(input);
+    await test.service.hydrateShipStationTrackingIdentity(input);
+    const before=(await pool.query("SELECT * FROM wms.carrier_dispatch_commands ORDER BY id")).rows;
+    await expect(test.service.captureReviewedHistoricalCarrierEvidence(input,preview.reviewHash)).rejects.toMatchObject({code:"HISTORICAL_CARRIER_COMMAND_CONFLICT"});
+    expect((await pool.query("SELECT * FROM wms.carrier_dispatch_commands ORDER BY id")).rows).toEqual(before);
+    expect(before[0].status).toBe("pending");
+  });
   it("accepts the UPS account/carrier split and creates one durable command across replay and concurrency", async () => {
     const tracking = "1ZTEST000000000001";
     const labelId = await seedLabel(tracking, { carrier: "ups_walleted" });
