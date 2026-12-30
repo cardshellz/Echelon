@@ -704,6 +704,6 @@ describe("PostgreSQL CI coverage and isolation", () => {
     expect(workflow).toContain("name: PostgreSQL hardening tests");
     expect(workflow).toContain("needs: [preflight, postgres-hardening-shard]");
     expect(workflow).toContain("if: " + "$" + "{{ always() }}");
-    expect(workflow).toContain("node scripts/ci/require-selected-success.mjs postgres-hardening-shard");
+    expect(workflow).toContain("node --import tsx scripts/ci/require-postgres-success.ts");
   });
 });

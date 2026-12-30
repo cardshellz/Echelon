@@ -16,6 +16,9 @@ export interface PostgresImpactPlan {
 // Keep the full manifest's eight-way partition on full runs. Small selections
 // use fewer runners; two minutes of measured test work is the initial target.
 export const SELECTED_POSTGRES_TARGET_MS = 120_000;
+// A complete migration performance suite owns a fresh PostgreSQL service, not
+// just a fresh database on a service whose WAL history depends on shard order.
+export const ISOLATED_POSTGRES_SUITE = "server/modules/dropship/__tests__/integration/dropship-selection-picks-migration.integration.test.ts";
 const globalFiles = ["package.json", "package-lock.json", ".npmrc", ".nvmrc", "tsconfig.json",
   "vitest.config.ts", "server/db.ts", "server/storage.ts", "shared/schema.ts", "shared/schema/index.ts"];
 const globalPrefixes = ["migrations/", "test/fixtures/", "test/helpers/", "test/support/",
@@ -30,7 +33,8 @@ export function postgresSelectionShardCount(files: readonly string[]): number {
   const timings = POSTGRES_TEST_DURATION_MS as Readonly<Record<string, number>>;
   const fallback = Math.max(...Object.values(timings));
   const work = files.reduce((sum, file) => sum + (timings[file] ?? fallback), 0);
-  return Math.max(1, Math.min(POSTGRES_SHARD_COUNT, files.length, Math.ceil(work / SELECTED_POSTGRES_TARGET_MS)));
+  return Math.max(files.includes(ISOLATED_POSTGRES_SUITE) && files.length > 1 ? 2 : 1,
+    Math.min(POSTGRES_SHARD_COUNT, files.length, Math.ceil(work / SELECTED_POSTGRES_TARGET_MS)));
 }
 
 function plan(files: readonly string[], decisions: PostgresImpactPlan["decisions"]): PostgresImpactPlan {
@@ -89,7 +93,16 @@ export function validatePostgresSelection(raw: string | undefined): readonly str
   return files;
 }
 export function selectedPostgresShards(files: readonly string[]) {
-  return planPostgresShards(files, POSTGRES_TEST_DURATION_MS, postgresSelectionShardCount(files));
+  const count = postgresSelectionShardCount(files);
+  if (!files.includes(ISOLATED_POSTGRES_SUITE) || count === 1)
+    return planPostgresShards(files, POSTGRES_TEST_DURATION_MS, count);
+  const shared = planPostgresShards(files.filter(file => file !== ISOLATED_POSTGRES_SUITE), POSTGRES_TEST_DURATION_MS, count - 1);
+  const isolated = planPostgresShards([ISOLATED_POSTGRES_SUITE], POSTGRES_TEST_DURATION_MS, 1);
+  const shards = [...shared.shards, ...isolated.shards];
+  if (shards.flatMap(shard => shard.files).sort().join("\n") !== [...files].sort().join("\n"))
+    throw new Error("PostgreSQL isolation plan must retain every selected suite exactly once.");
+  return { ...shared, shards, unmeasuredFiles: [...shared.unmeasuredFiles, ...isolated.unmeasuredFiles],
+    unusedTimingFiles: shared.unusedTimingFiles.filter(file => file !== ISOLATED_POSTGRES_SUITE) };
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const selection = readPostgresImpactPlan();

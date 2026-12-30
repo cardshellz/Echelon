@@ -11,6 +11,7 @@ import { BROWSER_CONFIGS, BROWSER_FEATURES, validateBrowserFeatures } from "../.
 import { selectBrowserFeatures } from "../../../scripts/ci/browser-feature-impact.mjs";
 import { CI_GUARD_TEST_FILES } from "../../../scripts/ci/guard-test-manifest.mjs";
 import { testLaneArguments } from "../../../scripts/ci/run-test-lane.mjs";
+import { requirePostgresSuccess } from "../../../scripts/ci/require-postgres-success";
 import { requireSelectedSuccess } from "../../../scripts/ci/require-selected-success.mjs";
 import { runPostgresShard, type PostgresRunnerDependencies } from "../../../scripts/ci/postgres-tests";
 
@@ -256,6 +257,26 @@ describe("PostgreSQL coverage selection", () => {
     for (const raw of ["[]", "null", "{}", '["unknown.test.ts"]', JSON.stringify([files[0], files[0]]), "bad"])
       expect(() => validatePostgresSelection(raw)).toThrow();
     expect(validatePostgresSelection(undefined)).toEqual(POSTGRES_TEST_FILES);
+  });
+  it("isolates the complete migration suite and preserves all other selected files exactly once", () => {
+    const isolated = "server/modules/dropship/__tests__/integration/dropship-selection-picks-migration.integration.test.ts";
+    for (const files of [[isolated], [isolated, POSTGRES_TEST_FILES[0]!], POSTGRES_TEST_FILES]) {
+      const plan = selectedPostgresShards(files);
+      expect(plan.shards.filter(shard => shard.files.includes(isolated))).toEqual([expect.objectContaining({ files: [isolated] })]);
+      expect(plan.shards.flatMap(shard => shard.files).sort()).toEqual([...files].sort());
+    }
+  });
+  it("fails the aggregate for a missing, duplicated, failed or cancelled isolated shard", () => {
+    const isolated = "server/modules/dropship/__tests__/integration/dropship-selection-picks-migration.integration.test.ts";
+    const files = [isolated, POSTGRES_TEST_FILES[0]!];
+    const matrix = [{ shard: 1, count: 2 }, { shard: 2, count: 2 }];
+    const needs = (include: typeof matrix, result = "success") => ({
+      preflight: { result: "success", outputs: { run: "true", files: JSON.stringify(files), matrix: JSON.stringify({ include }) } },
+      "postgres-hardening-shard": { result },
+    });
+    expect(() => requirePostgresSuccess(needs(matrix))).not.toThrow();
+    for (const invalid of [matrix.slice(0, 1), [matrix[0]!, matrix[0]!]]) expect(() => requirePostgresSuccess(needs(invalid))).toThrow();
+    for (const result of ["failure", "cancelled", "skipped"]) expect(() => requirePostgresSuccess(needs(matrix, result))).toThrow();
   });
   it("rejects an invalid selection before opening a database connection", async () => {
     const dependencies = { createAdminConnection() { throw new Error("MUST NOT CONNECT"); } } as unknown as PostgresRunnerDependencies;
