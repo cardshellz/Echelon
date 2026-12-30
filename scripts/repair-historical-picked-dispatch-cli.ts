@@ -11,10 +11,10 @@ function fail(code: string, message: string): never { throw Object.assign(new Er
 
 export interface Flags {
   help: boolean; mode: "dry-run" | "execute"; sourceItemId: number | null;
-  actor: string | null; reason: string | null; reviewHash: string | null; limit: number;
+  actor: string | null; reason: string | null; reviewHash: string | null; limit: number; custodyOnly?: boolean;
 }
 export function parseFlags(argv: string[]): Flags {
-  const allowed = new Set(["--help", "--dry-run", "--execute"]);
+  const allowed = new Set(["--help", "--dry-run", "--execute", "--custody-only"]);
   const keys = new Set<string>();
   for (const flag of argv) {
     const key = flag.split("=")[0];
@@ -32,13 +32,13 @@ export function parseFlags(argv: string[]): Flags {
   }
   const flags: Flags = { help: keys.has("--help"), mode: keys.has("--execute") ? "execute" : "dry-run",
     sourceItemId: integer("--source-item-id", 2_147_483_647), limit: integer("--limit", 200) ?? 50,
-    actor: text("--actor"), reason: text("--reason"), reviewHash: text("--review-hash") };
+    actor: text("--actor"), reason: text("--reason"), reviewHash: text("--review-hash"), custodyOnly: keys.has("--custody-only") };
   if (flags.mode === "execute" && (!flags.sourceItemId || !flags.actor || !flags.reason || !flags.reviewHash || !/^[a-f0-9]{64}$/.test(flags.reviewHash))) {
     fail("INVALID_ARGUMENT", "Execute requires one source-item-id, actor, reason and the exact previously reviewed hash");
   }
   if (flags.mode === "dry-run" && flags.reviewHash) fail("INVALID_ARGUMENT", "Review hash is only used for execution");
   if (flags.sourceItemId && (!flags.actor || !flags.reason)) fail("INVALID_ARGUMENT", "Source preview requires the same actor and reason as any later execution");
-  if (!flags.sourceItemId && (flags.actor || flags.reason)) fail("INVALID_ARGUMENT", "Actor and reason require a single exact source");
+  if (!flags.sourceItemId && (flags.actor || flags.reason || flags.custodyOnly)) fail("INVALID_ARGUMENT", "Actor and reason require a single exact source");
   return flags;
 }
 
@@ -58,6 +58,7 @@ async function main(argv: string[], usageCommand: string) {
     `Usage: ${usageCommand} --dry-run [--limit=50]`,
     `       ${usageCommand} --dry-run --source-item-id=N --actor=IDENTITY --reason=TEXT`,
     `       ${usageCommand} --execute --source-item-id=N --actor=IDENTITY --reason=TEXT --review-hash=HASH`,
+    "Optional --custody-only on both exact preview and execute binds a proof that the entire publication projection is unchanged. No new provider work.",
     "Execute uses the exact reviewed source, actor, reason and hash. No bulk execution or provider replay.",
   ].join("\n")); return; }
   const { pool } = await import("../server/db");

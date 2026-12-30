@@ -175,10 +175,16 @@ export function createHistoricalDispatchTool(pool: Pick<Pool, "connect">,
         if (flags.mode === "execute") fail("INVALID_ARGUMENT", "Bulk execute is forbidden");
         return readDiscovery(pool, flags.limit);
       }
+      const publicationPolicy = flags.custodyOnly ? "prove_no_exposure_change" as const : undefined;
       if (flags.mode === "dry-run") {
         const preview = await repository.previewPrepared(async (client) =>
-          resolver.preview(client, await readSourceRequest(client, flags)), proof);
-        return { ...preview, publicationEffect: {
+          resolver.preview(client, await readSourceRequest(client, flags)), proof, publicationPolicy);
+        return { ...preview, publicationEffect: flags.custodyOnly ? {
+          mode: "prove_no_exposure_change_on_apply",
+          physicalOnHandDelta: "0", reservedQuantityDelta: "0",
+          synchronousProviderCall: false, mayEnqueueProviderWork: false,
+          note: "The reviewed policy requires exact equality of the entire canonical before/after publication projection and durable outbox/selection work in the owning transaction. Existing unrelated defects remain with the publication owner; any changed effect rolls back custody.",
+        } : {
           mode: "canonical_replan_on_apply",
           physicalOnHandDelta: "0", reservedQuantityDelta: "0",
           synchronousProviderCall: false, mayEnqueueProviderWork: false,
@@ -187,7 +193,7 @@ export function createHistoricalDispatchTool(pool: Pick<Pool, "connect">,
       }
       if (!flags.reviewHash || !/^[a-f0-9]{64}$/.test(flags.reviewHash)) fail("INVALID_ARGUMENT", "A reviewed hash is required");
       return repository.dispatchPrepared(async (client) => resolver.resolve(client, await readSourceRequest(client, flags)),
-        { expectedHash: flags.reviewHash, proof });
+        { expectedHash: flags.reviewHash, proof, publicationPolicy });
     },
   };
 }
