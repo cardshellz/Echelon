@@ -42,20 +42,17 @@
       "scripts/fix-orphaned-reservations.cjs",
       "scripts/inventory-cutover-records-rehearsal-20260925.ts",
       "scripts/recover-allocation-exceptions.ts",
-      "scripts/repair-leaked-reservations.ts",
       "scripts/reserve-existing-orders.cjs"
     ],
     "inventory.inventory_lots": [
       "scripts/migrate-cogs-engine.ts",
-      "scripts/remediate-lot-drift.ts",
-      "scripts/repair-leaked-reservations.ts"
+      "scripts/remediate-lot-drift.ts"
     ],
     "inventory.inventory_transactions": [
       "scripts/backfill-ledger-variances.ts",
       "scripts/cleanup-over-reserved.ts",
       "scripts/fix-orphaned-reservations.cjs",
       "scripts/recover-allocation-exceptions.ts",
-      "scripts/repair-leaked-reservations.ts",
       "scripts/reserve-existing-orders.cjs"
     ],
     "inventory.replen_tasks": [
