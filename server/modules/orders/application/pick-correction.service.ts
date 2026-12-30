@@ -33,7 +33,7 @@ export interface CorrectionDatabase extends CorrectionExecutor {
   transaction<T>(work: (tx: CorrectionExecutor) => Promise<T>): Promise<T>;
 }
 export interface CorrectivePicker {
-  (input: { correction: PickCorrection; targetQuantity: number; actor: string; method: "scan" | "manual" | "missed_pick_confirmation" }): Promise<void>;
+  (input: { correction: PickCorrection; targetQuantity: number; actor: string; method: "scan" | "manual" | "missed_pick_confirmation"; backgroundRetry?: true }): Promise<void>;
 }
 
 /** Durable answer first; inventory movement is then committed by the existing picker owner.
@@ -209,6 +209,8 @@ export class PickCorrectionService {
    * Retry the inventory record of one saved Yes. The answer and its retired
    * holds are re-applied idempotently, then the pick is attempted as the picker
    * who confirmed it (the physical act is theirs; only the retry is automatic).
+   * Background correction uses an existing exact source reservation only; it
+   * never creates a new claim, conversion or reallocation for historic stock.
    */
   async retryConfirmedPick(id: number): Promise<PickCorrection> {
     const correction = await this.db.transaction(async tx => {
@@ -251,7 +253,7 @@ export class PickCorrectionService {
   private async applyPick(correction: PickCorrection, targetQuantity: number, actor: string,
     method: "scan" | "manual" | "missed_pick_confirmation", options: { quietRepeat?: boolean } = {}): Promise<void> {
     try {
-      await this.pick({ correction, targetQuantity, actor, method });
+      await this.pick({ correction, targetQuantity, actor, method, ...(options.quietRepeat ? { backgroundRetry: true } : {}) });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Corrective pick failed. No completion was recorded.";
       const committedByAnotherAttempt = await this.db.transaction(async tx => {
@@ -289,7 +291,7 @@ export function createPickCorrectionService(
   picking: Pick<PickingUseCases, "pickItem">,
   clock: () => Date = () => new Date(),
 ): PickCorrectionService {
-  return new PickCorrectionService(db, async ({ correction, targetQuantity, actor, method }) => {
+  return new PickCorrectionService(db, async ({ correction, targetQuantity, actor, method, backgroundRetry }) => {
     const item = await storage.getOrderItemById(correction.orderItemId);
     if (!item) throw new PickCorrectionError("ITEM_NOT_FOUND", "The order item no longer exists.");
     let warehouseLocationId: number | undefined;
@@ -312,6 +314,7 @@ export function createPickCorrectionService(
       pickedQuantity: targetQuantity, pickMethod: method, userId: actor,
       pickCorrectionId: correction.id,
       pickCorrectionRevision: correction.revision,
+      ...(backgroundRetry ? { backgroundCorrectionRetry: true } : {}),
       warehouseLocationId,
     });
     if (!result.success) throw new PickCorrectionError(result.error ?? "PICK_FAILED", result.message ?? "The correction could not be saved.");

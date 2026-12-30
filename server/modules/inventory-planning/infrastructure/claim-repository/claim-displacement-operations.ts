@@ -1,3 +1,4 @@
+import { lockConfirmedShipmentCorrectionForClaim } from "../../../wms/pick-corrections-and-holds.api";
 import type { PoolClient } from "pg";
 
 import {
@@ -21,6 +22,9 @@ import {
 import { planCanonicalClaim } from "../../domain/inventory-availability-planner";
 import { captureActiveClaimSupplySnapshotInsideTransaction } from "../inventory-availability-shadow.repository";
 import {
+  assertConfirmedShipmentClaimTarget,
+  assertNoMissingPickClaimMutation,
+  assertNoUnreconciledShipmentDebit,
   buildPlanRequest,
   discoverActiveGraphProducts,
   loadActiveClaim,
@@ -253,7 +257,8 @@ export async function executeDisplaceForConfirmedShipment(
           "The order's active canonical claim does not match the expected displacement recipient.",
           { expectedClaimId: command.expectedClaimId, activeClaimId: preliminaryClaim?.id.toString() ?? null });
       }
-      const preliminaryOrder = await loadOrder(client, command.orderId, false);
+      const preliminaryOrder = await loadOrder(client, command.orderId, false, command.orderItemId);
+      assertConfirmedShipmentClaimTarget(preliminaryOrder, command.orderItemId);
       if (!orderClaimable(preliminaryOrder, true)) {
         throw displacementError("REPLACEMENT_ORDER_NOT_CLAIMABLE",
           "The order is cancelled or has nothing left to reserve.",
@@ -306,7 +311,7 @@ export async function executeDisplaceForConfirmedShipment(
 
       const lockedOrders = new Map<number, LockedOrder>();
       for (const orderId of uniqueSorted([command.orderId, ...preliminaryDonors.map((donor) => donor.orderId)])) {
-        lockedOrders.set(orderId, await loadOrder(client, orderId, true));
+        lockedOrders.set(orderId, await loadOrder(client, orderId, true, orderId === command.orderId ? command.orderItemId : undefined));
       }
       const recipientOrder = lockedOrders.get(command.orderId)!;
       if (!orderClaimable(recipientOrder, true)
@@ -334,6 +339,7 @@ export async function executeDisplaceForConfirmedShipment(
           throw displacementError("CLAIM_DISPLACEMENT_SET_CHANGED",
             "A donor claim changed while displacement locks were being acquired.", { claimId: donor.claimId.toString() });
         }
+        assertNoMissingPickClaimMutation(lockedOrders.get(donor.orderId)!, donorClaim);
         donorClaims.push(donorClaim);
       }
       const lockedNeed = await loadDisplacementNeed(client, claim, recipientOrder, command.orderItemId, quantity);
@@ -347,6 +353,10 @@ export async function executeDisplaceForConfirmedShipment(
           "The displacement set changed while its locks were being acquired.");
       }
 
+      assertConfirmedShipmentClaimTarget(recipientOrder, command.orderItemId);
+      await lockConfirmedShipmentCorrectionForClaim(client, command.orderItemId, command.actor, command.confirmedShipmentCorrection);
+      await assertNoUnreconciledShipmentDebit(client, command.orderId, command.orderItemId);
+      assertNoMissingPickClaimMutation(recipientOrder, claim, command.orderItemId);
       // The recipient follows the same rules as a supply refresh.
       if (!await orderDemandMatchesClaim(client, recipientOrder, claim)) {
         throw displacementError("CLAIM_SUPPLY_REFRESH_DEMAND_CHANGED",
@@ -366,6 +376,9 @@ export async function executeDisplaceForConfirmedShipment(
         actor: command.actor,
         reason: command.reason,
         refreshSupply: true,
+        recordConfirmedShipment: true,
+        confirmedShipmentOrderItemId: command.orderItemId,
+        confirmedShipmentCorrection: command.confirmedShipmentCorrection,
       });
       const donorCommands = new Map(donorClaims.map((donorClaim) => [donorClaim.id.toString(),
         canonicalAvailabilityClaimReplacementCommandSchema.parse({

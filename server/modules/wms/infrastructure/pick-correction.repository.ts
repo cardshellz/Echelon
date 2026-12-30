@@ -165,6 +165,27 @@ export async function lockClaimPickCorrection(client: {
   if (result.rows?.length !== 1) throw new PickCorrectionError("CORRECTION_CHANGED", "Corrective pick authorization changed.");
 }
 
+/**
+ * Historical claim creation/replanning can reserve stock before the pick
+ * movement posts. Fence that reservation under the same WMS order lock to
+ * the exact saved Yes, not merely the caller's assertion that it shipped.
+ */
+export async function lockConfirmedShipmentCorrectionForClaim(client: {
+  query(statement: string, parameters?: any[]): Promise<{ rows?: any[] }>;
+}, orderItemId: number, actor: string, evidence: {
+  correctionId: number; correctionRevision: number; targetPickedQuantity: number;
+}): Promise<void> {
+  const result = await client.query(`SELECT c.id FROM wms.pick_corrections c JOIN wms.order_items oi ON oi.id=c.order_item_id
+    WHERE c.id=$1 AND c.order_item_id=$2 AND c.state='picking_required' AND c.answer='yes'
+      AND c.assigned_picker_id=$3 AND c.revision=$4 AND c.declared_quantity=$5
+      AND c.declared_quantity<=oi.quantity AND c.declared_quantity<=oi.fulfilled_quantity
+      AND c.declared_quantity>oi.picked_quantity FOR UPDATE OF c`,
+    [evidence.correctionId, orderItemId, actor, evidence.correctionRevision, evidence.targetPickedQuantity]);
+  if (result.rows?.length !== 1) {
+    throw new PickCorrectionError("CORRECTION_CHANGED", "The original confirmed shipment correction changed. Refresh it before reserving inventory.");
+  }
+}
+
 export async function savePickCorrectionAnswer(db: CorrectionExecutor, id: number,
   answer: "yes" | "no", actor: string, occurredAt: Date): Promise<void> {
   await db.execute(sql`UPDATE wms.pick_corrections SET state='picking_required',answer=${answer},

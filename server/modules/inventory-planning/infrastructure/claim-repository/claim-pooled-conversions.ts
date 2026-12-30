@@ -14,6 +14,7 @@ import { planCanonicalClaim } from "../../domain/inventory-availability-planner"
 import { readClaimPickPackagingPath } from "../claim-pick-packaging-path.reader";
 import { captureActiveClaimSupplySnapshotInsideTransaction } from "../inventory-availability-shadow.repository";
 import {
+  assertNoMissingPickClaimMutation,
   buildPlanRequest,
   discoverActiveGraphProducts,
   loadActiveClaim,
@@ -338,8 +339,7 @@ async function discoverFollowerClaimRows(
        FROM inventory.availability_claims AS fc
        JOIN wms.orders AS fo
          ON fo.id = fc.order_id
-        AND COALESCE(fo.warehouse_status, '') NOT IN ('shipped', 'cancelled', 'completed')
-       WHERE fc.status = 'active'
+         WHERE fc.status = 'active'
          AND fc.id <> ($1::text)::bigint
          AND (
            EXISTS (
@@ -374,7 +374,6 @@ async function discoverFollowerClaimRows(
      FROM inventory.availability_claims AS fc
      JOIN wms.orders AS fo
        ON fo.id = fc.order_id
-      AND COALESCE(fo.warehouse_status, '') NOT IN ('shipped', 'cancelled', 'completed')
      WHERE fc.status = 'active'
        AND fc.id <> ($1::text)::bigint
        AND jsonb_typeof(fc.plan_payload->'pooledOperations') = 'array'
@@ -1338,9 +1337,19 @@ export async function replanPooledFollowerClaims(
       const claimId = positiveBigInt(row.id, "pooledFollower.claimId");
       const orderId = positiveInteger(row.order_id, "pooledFollower.orderId");
       const order = lockedOrders.get(orderId)!;
-      if (!orderClaimable(order, false)) continue;
+      // A fulfilled follower with missing pick debt may still rely on this
+      // donor. Do not silently skip it or replan its old debt as fresh demand;
+      // abort the enclosing owner transaction before orphaning its share.
       const followerClaim = await loadActiveClaimById(client, claimId, true);
       if (!followerClaim || followerClaim.orderId !== orderId) continue;
+      assertNoMissingPickClaimMutation(order, followerClaim);
+      if (!orderClaimable(order, false)) {
+        throw new InventoryAvailabilityClaimRepositoryError(
+          "POOLED_FOLLOWER_TERMINAL_REVIEW_REQUIRED",
+          "A terminal or otherwise demandless follower still has a live pooled conversion share. Reconcile its exact claim before removing its donor.",
+          { orderId, claimId: followerClaim.id.toString(), donorClaimId: donorIdText },
+        );
+      }
       const balances = await loadClaimLineBalances(client, followerClaim);
       if (balances.some((line) => line.pickedTargetQty > BigInt(0) && line.remainingRequestedQty > BigInt(0))) {
         partiallyPickedFollowers.push({ order, claim: followerClaim });
@@ -1876,6 +1885,7 @@ export async function executeRepairStrandedPooledClaims(
           await client.query("ROLLBACK");
           break;
         }
+        assertNoMissingPickClaimMutation(order, claim);
 
         const occurredAt = deps.clock();
         const balances = await loadClaimLineBalances(client, claim);

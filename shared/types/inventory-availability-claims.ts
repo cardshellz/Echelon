@@ -14,6 +14,9 @@ const nonnegativeBigintString = z.string().regex(/^(0|[1-9][0-9]*)$/);
 const postgresInteger = z.number().int().min(-2_147_483_648).max(2_147_483_647);
 const nonnegativePostgresInteger = z.number().int().nonnegative().max(2_147_483_647);
 
+export const confirmedShipmentClaimFenceSchema = z.object({ correctionId: positiveInteger, correctionRevision: positiveInteger, targetPickedQuantity: positiveInteger }).strict();
+export type ConfirmedShipmentClaimFence = z.infer<typeof confirmedShipmentClaimFenceSchema>;
+
 const canonicalWmsPickProgressSchema = z.object({
   expectedStatus: z.enum(["pending", "in_progress", "completed", "short"]),
   expectedPickedQuantity: nonnegativePostgresInteger,
@@ -69,7 +72,12 @@ export const canonicalAvailabilityClaimCommandSchema = z.object({
    * not claimable.
    */
   recordConfirmedShipment: z.literal(true).optional(),
-}).strict();
+  confirmedShipmentOrderItemId: positiveInteger.optional(),
+  confirmedShipmentCorrection: confirmedShipmentClaimFenceSchema.optional(),
+}).strict().refine(command => (command.recordConfirmedShipment === true) === (command.confirmedShipmentOrderItemId !== undefined) && (command.recordConfirmedShipment === true) === (command.confirmedShipmentCorrection !== undefined), {
+  path: ["confirmedShipmentOrderItemId"],
+  message: "Confirmed-shipment claims require the exact correction order item",
+});
 
 export const canonicalAvailabilityClaimReleaseCommandSchema = z.object({
   orderId: positiveInteger,
@@ -109,15 +117,24 @@ export const canonicalAvailabilityClaimReplacementCommandSchema = z.object({
    * Re-plan an unchanged-demand claim that was planned short, using supply that
    * arrived after it was claimed. Commits only when no line loses planned
    * quantity and total shortfall strictly drops; otherwise nothing changes.
-   * Allowed on a shipped order, whose remaining demand is only its shipped
-   * units that were never recorded as picked.
+   * Historical shipped-but-unrecorded demand requires explicit correction intent.
    */
   refreshSupply: z.literal(true).optional(),
+  /** Same owner intent as a confirmed-shipment claim, never an ordinary supply refresh. */
+  recordConfirmedShipment: z.literal(true).optional(),
+  confirmedShipmentOrderItemId: positiveInteger.optional(),
+  confirmedShipmentCorrection: confirmedShipmentClaimFenceSchema.optional(),
   /** Internal admission fence for a refresh triggered by a prepared warehouse scan. */
   pickingAssignmentRevision: nonnegativeBigintString.optional(),
 }).strict().refine(command => command.pickingAssignmentRevision === undefined || command.refreshSupply === true, {
   path: ["pickingAssignmentRevision"],
   message: "The picker assignment fence applies only to supply refresh",
+}).refine(command => command.recordConfirmedShipment === undefined || command.refreshSupply === true, {
+  path: ["recordConfirmedShipment"],
+  message: "Confirmed-shipment intent applies only to supply refresh",
+}).refine(command => (command.recordConfirmedShipment === true) === (command.confirmedShipmentOrderItemId !== undefined) && (command.recordConfirmedShipment === true) === (command.confirmedShipmentCorrection !== undefined), {
+  path: ["confirmedShipmentOrderItemId"],
+  message: "Confirmed-shipment refresh requires the exact correction order item",
 });
 
 /**
@@ -133,6 +150,7 @@ export const canonicalAvailabilityClaimDisplacementCommandSchema = z.object({
   orderItemId: positiveInteger,
   /** Units of the line that must be owned by the claim for the pick to record. */
   quantity: positiveBigintString,
+  confirmedShipmentCorrection: confirmedShipmentClaimFenceSchema,
   idempotencyKey: nonblank(120),
   actor: nonblank(100),
   reason: nonblank(1000),

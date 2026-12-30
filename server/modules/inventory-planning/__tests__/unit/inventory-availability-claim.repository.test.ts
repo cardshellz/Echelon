@@ -681,6 +681,8 @@ describe("PostgresInventoryAvailabilityClaimRepository", () => {
           }],
         };
       }
+      if (mode === "correction" && text.includes("FROM inventory.inventory_transactions t")
+        && text.includes("t.transaction_type='ship'")) return { rows: [] };
       if (text.includes("FROM warehouse.warehouse_locations")) {
         return {
           rows: [{ warehouse_id: 1, is_active: 1, is_pickable: 1, cycle_count_freeze_id: null }],

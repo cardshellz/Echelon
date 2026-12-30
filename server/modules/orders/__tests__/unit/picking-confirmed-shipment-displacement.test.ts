@@ -45,9 +45,9 @@ function harness(options: { displace: ReturnType<typeof vi.fn>; pickClaimLine: R
   const service = new PickingUseCases({} as any, { getLevel: vi.fn(async () => ({ variantQty: 136 })) } as any,
     {} as any, storage as any);
   // A live scan is of an item that has not shipped; a confirmation is of one that has.
-  const pick = (pickMethod: string) => (service as any).applyCanonicalPickProgress(context, { itemId: 5,
+  const pick = (pickMethod: string, backgroundCorrectionRetry = false) => (service as any).applyCanonicalPickProgress(context, { itemId: 5,
     beforeItem: pickMethod === "missed_pick_confirmation" ? beforeItem : { ...beforeItem, fulfilledQuantity: 0 },
-    status: "completed", effectivePickedQuantity: 10, warehouseId: 1, warehouseLocationId: 11, userId: "picker", pickMethod,
+    status: "completed", effectivePickedQuantity: 10, warehouseId: 1, warehouseLocationId: 11, userId: "picker", pickMethod, backgroundCorrectionRetry,
     ...(pickMethod === "missed_pick_confirmation" ? { pickCorrectionId: 3, pickCorrectionRevision: 2 } : {}) });
   return { pick, displace, replaceOrderClaim };
 }
@@ -77,6 +77,18 @@ describe("a confirmed shipment whose stock is promised to unstarted orders", () 
       context: expect.objectContaining({ reason: "claim_line_unreserved", refreshDeclinedCode: "CLAIM_DISPLACEMENT_NO_DONORS" }),
     });
     expect(pickClaimLine).toHaveBeenCalledOnce();
+  });
+
+  it.each(["CLAIM_LINE_PICK_OVERAGE","CLAIM_PICK_LOCATION_SHORTFALL"])("keeps saved background correction %s for source review without replan or displacement", async code => {
+    const pickClaimLine = vi.fn().mockRejectedValue(codedError(code));
+    const {pick,displace,replaceOrderClaim} = harness({displace:vi.fn(),pickClaimLine});
+    await expect(pick("missed_pick_confirmation",true)).rejects.toMatchObject({
+      context:{reason:"confirmed_shipment_source_review_required",originalErrorCode:code},
+    });
+    expect(pickClaimLine).toHaveBeenCalledOnce();
+    expect(pickClaimLine).toHaveBeenCalledWith(expect.objectContaining({locationStrategy:"strict",skipPackageConversions:true}));
+    expect(replaceOrderClaim).not.toHaveBeenCalled();
+    expect(displace).not.toHaveBeenCalled();
   });
 
   it("never displaces other orders for a live scan", async () => {

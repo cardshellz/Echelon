@@ -10,6 +10,7 @@ import {
   type CanonicalAvailabilityClaimResult,
 } from "@shared/types/inventory-availability-claims";
 import { canonicalJson } from "@shared/utils/canonical-json";
+import { lockConfirmedShipmentCorrectionForClaim } from "../../../wms/pick-corrections-and-holds.api";
 import { assertPickingAssignmentRevision } from "../../../wms/picking-execution.api";
 import {
   rejectSupplyRefreshBeforePlanning,
@@ -19,6 +20,9 @@ import {
 import { planCanonicalClaim } from "../../domain/inventory-availability-planner";
 import { captureActiveClaimSupplySnapshotInsideTransaction } from "../inventory-availability-shadow.repository";
 import {
+  assertConfirmedShipmentClaimTarget,
+  assertNoMissingPickClaimMutation,
+  assertNoUnreconciledShipmentDebit,
   buildPlanRequest,
   discoverActiveGraphProducts,
   loadActiveClaim,
@@ -87,7 +91,8 @@ export async function executeClaimOrder(
       }
 
       const authority = await requireCanonicalAuthority(client);
-      const preliminaryOrder = await loadOrder(client, command.orderId, false);
+      const preliminaryOrder = await loadOrder(client, command.orderId, false, command.confirmedShipmentOrderItemId);
+      assertConfirmedShipmentClaimTarget(preliminaryOrder, command.confirmedShipmentOrderItemId);
       if (!orderClaimable(preliminaryOrder, command.recordConfirmedShipment === true)) {
         const result = await persistNoopCommand(client, command, "claim", requestHash, occurredAt);
         await client.query("COMMIT");
@@ -104,7 +109,12 @@ export async function executeClaimOrder(
         preliminaryOrder.lines.map((line) => line.targetVariantId),
       );
       await lockPlanningPolicyHeads(client, preliminarySnapshot);
-      const lockedOrder = await loadOrder(client, command.orderId, true);
+      const lockedOrder = await loadOrder(client, command.orderId, true, command.confirmedShipmentOrderItemId);
+      assertConfirmedShipmentClaimTarget(lockedOrder, command.confirmedShipmentOrderItemId);
+      if (command.confirmedShipmentOrderItemId !== undefined && command.confirmedShipmentCorrection) {
+        await lockConfirmedShipmentCorrectionForClaim(client, command.confirmedShipmentOrderItemId, command.actor, command.confirmedShipmentCorrection);
+        await assertNoUnreconciledShipmentDebit(client, command.orderId, command.confirmedShipmentOrderItemId);
+      }
       if (!orderClaimable(lockedOrder, command.recordConfirmedShipment === true)) {
         const result = await persistNoopCommand(client, command, "claim", requestHash, occurredAt);
         await client.query("COMMIT");
@@ -125,6 +135,7 @@ export async function executeClaimOrder(
       const activeClaim = await loadActiveClaim(client, command.orderId);
       if (activeClaim) {
         if (!await orderDemandMatchesClaim(client, lockedOrder, activeClaim)) {
+          assertNoMissingPickClaimMutation(lockedOrder, activeClaim, command.confirmedShipmentOrderItemId);
           throw new InventoryAvailabilityClaimRepositoryError(
             "ACTIVE_CLAIM_REPLACEMENT_REQUIRED",
             "The locked order demand differs from its active canonical claim and must be replaced atomically.",
@@ -276,8 +287,10 @@ export async function executeReplaceOrderClaim(
         );
       }
 
-      const preliminaryOrder = await loadOrder(client, command.orderId, false);
-      if (!orderClaimable(preliminaryOrder, command.refreshSupply === true)) {
+      const preliminaryOrder = await loadOrder(client, command.orderId, false, command.confirmedShipmentOrderItemId);
+      assertConfirmedShipmentClaimTarget(preliminaryOrder, command.confirmedShipmentOrderItemId);
+      assertNoMissingPickClaimMutation(preliminaryOrder, preliminaryClaim, command.confirmedShipmentOrderItemId);
+      if (!orderClaimable(preliminaryOrder, command.recordConfirmedShipment === true)) {
         throw new InventoryAvailabilityClaimRepositoryError(
           "REPLACEMENT_ORDER_NOT_CLAIMABLE",
           "A terminal order or an order without remaining claimable demand must use canonical release or cancellation.",
@@ -312,7 +325,12 @@ export async function executeReplaceOrderClaim(
       );
       await lockPlanningPolicyHeads(client, preliminarySnapshot);
 
-      const lockedOrder = await loadOrder(client, command.orderId, true);
+      const lockedOrder = await loadOrder(client, command.orderId, true, command.confirmedShipmentOrderItemId);
+      assertConfirmedShipmentClaimTarget(lockedOrder, command.confirmedShipmentOrderItemId);
+      if (command.confirmedShipmentOrderItemId !== undefined && command.confirmedShipmentCorrection) {
+        await lockConfirmedShipmentCorrectionForClaim(client, command.confirmedShipmentOrderItemId, command.actor, command.confirmedShipmentCorrection);
+        await assertNoUnreconciledShipmentDebit(client, command.orderId, command.confirmedShipmentOrderItemId);
+      }
       if (pickingAssignmentRevision !== undefined) {
         // The WMS row locked by loadOrder prevents a release/reclaim until the
         // replacement commits or rolls back, without changing lock order.
@@ -322,7 +340,10 @@ export async function executeReplaceOrderClaim(
         );
         assertPickingAssignmentRevision(pickingAssignmentRevision, assignment.rows[0]?.revision);
       }
-      if (!orderClaimable(lockedOrder, command.refreshSupply === true)) {
+      // Reject new historical debt under the same WMS lock too; this
+      // exception deliberately does not trigger the release fallback.
+      assertNoMissingPickClaimMutation(lockedOrder, preliminaryClaim, command.confirmedShipmentOrderItemId);
+      if (!orderClaimable(lockedOrder, command.recordConfirmedShipment === true)) {
         throw new InventoryAvailabilityClaimRepositoryError(
           "REPLACEMENT_ORDER_NOT_CLAIMABLE",
           "The order became terminal or lost all claimable demand while replacement locks were being acquired.",
@@ -595,8 +616,9 @@ export async function executeReleaseOrderClaim(
           },
         );
       }
+      assertNoMissingPickClaimMutation(lockedOrder, claim);
       if (command.requireNoClaimableDemand === true
-        && !["cancelled", "shipped"].includes(lockedOrder.warehouseStatus)
+        && !["cancelled", "shipped", "completed"].includes(lockedOrder.warehouseStatus)
         && lockedOrder.lines.length > 0) {
         throw new InventoryAvailabilityClaimRepositoryError(
           "ORDER_STILL_HAS_CLAIMABLE_DEMAND",

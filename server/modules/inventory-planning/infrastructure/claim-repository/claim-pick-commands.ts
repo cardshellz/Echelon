@@ -21,6 +21,7 @@ import {
 } from "./claim-operation-commands";
 import { materializePooledFollowerPick, replanPooledFollowerClaims } from "./claim-pooled-conversions";
 import {
+  assertNoUnreconciledShipmentDebit,
   loadClaimById,
   loadClaimProductIds,
   loadOrder,
@@ -134,6 +135,7 @@ export async function executePickClaimLine(
           command.actor,
           command.wmsProgress.pickCorrectionRevision,
         );
+        await assertNoUnreconciledShipmentDebit(client, order.orderId, command.orderItemId);
       }
       const lockedClaim = await loadClaimById(client, claimId, true);
       if (!lockedClaim || lockedClaim.status !== "active" || lockedClaim.orderId !== preliminaryClaim.orderId) {
