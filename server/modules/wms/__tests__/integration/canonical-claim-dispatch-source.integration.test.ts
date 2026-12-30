@@ -40,7 +40,9 @@ describeDatabase.sequential("WMS canonical dispatch source PostgreSQL owner", ()
         correction_for_physical_shipment_item_id bigint, package_allocation_entry_id bigint, sku text, provider_physical_shipment_line_id text,
         provider_order_line_id text, created_at timestamptz, label_replacement_source_item_id integer);
       CREATE TABLE wms.package_allocation_source_lines(id bigint PRIMARY KEY,source_wms_shipment_item_id integer);
-      CREATE TABLE wms.package_allocation_entries(id bigint PRIMARY KEY,package_allocation_source_line_id bigint);
+      CREATE TABLE wms.package_allocation_group_source_lines(package_allocation_group_id bigint,package_allocation_source_line_id bigint PRIMARY KEY);
+      CREATE TABLE wms.package_allocation_plans(id bigint PRIMARY KEY,package_allocation_group_id bigint);
+      CREATE TABLE wms.package_allocation_entries(id bigint PRIMARY KEY,package_allocation_source_line_id bigint,package_allocation_plan_id bigint);
     `);
     await pool.query(readFileSync("migrations/182_physical_shipment_item_quantity_adjustments.sql", "utf8"));
   });

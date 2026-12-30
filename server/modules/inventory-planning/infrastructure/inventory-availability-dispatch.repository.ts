@@ -75,7 +75,7 @@ export class PostgresCanonicalClaimDispatchRepository implements CanonicalClaimD
     return this.dispatchPrepared(async () => command);
   }
 
-  /** No write-capable callback, lock, bin binding, publication or journal in preview. */
+  /** Database-enforced read-only snapshot: no source lock, bin binding, publication or journal. */
   async previewPrepared(
     prepare: (client: PoolClient) => Promise<PreparedReview>,
     proof: ReviewedCanonicalDispatchProof,

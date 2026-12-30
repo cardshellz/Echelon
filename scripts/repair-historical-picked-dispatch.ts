@@ -77,9 +77,9 @@ export function createHistoricalDispatchProof(owner: WmsCanonicalClaimDispatchSo
       "HISTORICAL_DISPATCH_PARTIAL_PICKED_SCOPE", "One reviewed source must exhaust the exact remaining picked owner");
     const wmsProof = await owner.historicalProof(client, command, locked);
     const commercial = (await client.query(`SELECT line.id::text AS line_id, orders.id::text AS oms_order_id,
-        orders.status, orders.fulfillment_status AS order_fulfillment_status,
+        orders.status, orders.financial_status, orders.fulfillment_status AS order_fulfillment_status,
         line.fulfillment_status AS line_fulfillment_status, line.authority_fulfillable_quantity,
-        line.cancelled_quantity, line.refunded_quantity, item.quantity, item.picked_quantity, item.fulfilled_quantity
+        line.cancelled_quantity, line.refunded_quantity, orders.cancelled_at, orders.refunded_at, item.quantity, item.picked_quantity, item.fulfilled_quantity
       FROM wms.order_items item
       JOIN wms.orders warehouse_order ON warehouse_order.id=item.order_id
       JOIN oms.oms_order_lines line ON line.id=item.oms_order_line_id
@@ -91,6 +91,7 @@ export function createHistoricalDispatchProof(owner: WmsCanonicalClaimDispatchSo
       ${locked ? "FOR SHARE OF orders,line" : ""}`, [command.orderItemId, command.orderId, command.productVariantId])).rows[0];
     requireFact(!!commercial && commercial.order_fulfillment_status === "fulfilled"
       && commercial.line_fulfillment_status === "fulfilled" && !["cancelled","refunded"].includes(commercial.status)
+      && !["refunded","voided"].includes(commercial.financial_status) && !commercial.cancelled_at && !commercial.refunded_at
       && commercial.cancelled_quantity === 0 && commercial.refunded_quantity === 0
       && commercial.quantity > 0 && commercial.fulfilled_quantity === commercial.quantity
       && commercial.picked_quantity === commercial.quantity && commercial.quantity >= commercial.authority_fulfillable_quantity,
@@ -143,10 +144,11 @@ export function createHistoricalDispatchProof(owner: WmsCanonicalClaimDispatchSo
 
     const legacy = await client.query(`SELECT txn.id FROM inventory.inventory_transactions txn
       WHERE txn.transaction_type='ship' AND (txn.order_item_id=$1 OR txn.shipment_item_id=$2
-        OR (txn.shipment_id=$3 AND txn.order_item_id=$1))
+        OR (txn.shipment_id=$3 AND txn.order_item_id IS NULL AND txn.shipment_item_id IS NULL)
+        OR (txn.order_id=$4 AND txn.product_variant_id=$5 AND txn.order_item_id IS NULL AND txn.shipment_item_id IS NULL))
         AND NOT EXISTS (SELECT 1 FROM inventory.availability_claim_dispatch_receipts receipt
           WHERE receipt.inventory_transaction_id=txn.id)
-      LIMIT 1`, [command.orderItemId, command.sourceShipmentItemId, command.outboundShipmentId]);
+      LIMIT 1`, [command.orderItemId, command.sourceShipmentItemId, command.outboundShipmentId, command.orderId, command.productVariantId]);
     const operational = await client.query(`SELECT id FROM inventory.operational_shipment_dispatch_receipts
       WHERE source_shipment_item_id=$1 OR physical_shipment_item_id=$2 LIMIT 1`,
     [command.sourceShipmentItemId, command.physicalShipmentItemId]);

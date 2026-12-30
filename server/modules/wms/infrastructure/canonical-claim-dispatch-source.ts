@@ -151,7 +151,10 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
           SELECT item.id,item.physical_shipment_id FROM wms.physical_shipment_items item WHERE item.label_replacement_source_item_id=$1
           UNION ALL
           SELECT item.id,item.physical_shipment_id FROM wms.package_allocation_source_lines allocation
-          JOIN wms.package_allocation_entries entry ON entry.package_allocation_source_line_id=allocation.id
+          JOIN wms.package_allocation_group_source_lines membership ON membership.package_allocation_source_line_id=allocation.id
+          JOIN wms.package_allocation_plans plan ON plan.package_allocation_group_id=membership.package_allocation_group_id
+          JOIN wms.package_allocation_entries entry ON entry.package_allocation_plan_id=plan.id
+            AND entry.package_allocation_source_line_id=allocation.id
           JOIN wms.physical_shipment_items item ON item.package_allocation_entry_id=entry.id
           WHERE allocation.source_wms_shipment_item_id=$1
         ) physical ORDER BY id LIMIT 2`, [source.id]);

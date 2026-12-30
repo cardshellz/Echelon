@@ -184,7 +184,6 @@ const historicalFixtureSql = `${dispatchRuntimeFixtureSql}
   ALTER TABLE inventory.inventory_transactions ADD COLUMN voided_at timestamptz;
   CREATE TABLE inventory.operational_shipment_dispatch_receipts(id bigint PRIMARY KEY,source_shipment_item_id integer,physical_shipment_item_id bigint);
   CREATE TABLE wms.package_allocation_groups(id bigint PRIMARY KEY,current_version integer);
-  CREATE TABLE wms.package_allocation_plans(id bigint PRIMARY KEY,package_allocation_group_id bigint,plan_version integer,outcome text);
   CREATE TABLE wms.package_allocation_package_bindings(id bigint PRIMARY KEY,package_allocation_group_id bigint,provider text,provider_physical_shipment_id text);
   CREATE TABLE wms.shipping_provider_labels(id bigint PRIMARY KEY,provider text,provider_label_id text,tracking_number text,
     label_status text,voided_at timestamptz,label_direction text,normalized_tracking_number text);
@@ -192,7 +191,7 @@ const historicalFixtureSql = `${dispatchRuntimeFixtureSql}
   CREATE TABLE wms.carrier_tracking_events(id bigint PRIMARY KEY,dispatch_evidence text,normalized_tracking_number text);
   CREATE TABLE wms.carrier_tracking_event_matches(id bigint PRIMARY KEY,carrier_tracking_event_id bigint,shipping_provider_label_id bigint,
     match_status text,created_at timestamptz);
-  CREATE TABLE oms.oms_orders(id bigint PRIMARY KEY,status text,fulfillment_status text);
+  CREATE TABLE oms.oms_orders(id bigint PRIMARY KEY,status text,fulfillment_status text,financial_status text DEFAULT 'paid',cancelled_at timestamp,refunded_at timestamp);
   CREATE TABLE oms.oms_order_lines(id bigint PRIMARY KEY,order_id bigint,product_variant_id integer,fulfillment_status text,
     authority_fulfillable_quantity integer,cancelled_quantity integer,refunded_quantity integer);
   CREATE TABLE oms.shopify_label_void_work(id bigint PRIMARY KEY,physical_shipment_id bigint,oms_order_id bigint);
@@ -220,7 +219,7 @@ describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owne
   });
   beforeEach(async () => {
     hook.mockClear();
-    await pool.query(`TRUNCATE inventory.operational_shipment_dispatch_receipts, wms.package_allocation_source_lines,
+    await pool.query(`TRUNCATE inventory.operational_shipment_dispatch_receipts, wms.package_allocation_source_lines,wms.package_allocation_group_source_lines,
       wms.package_allocation_groups,wms.package_allocation_plans,wms.package_allocation_package_bindings,wms.package_allocation_entries,
       wms.shipping_provider_labels,wms.carrier_dispatch_commands,wms.carrier_tracking_events,wms.carrier_tracking_event_matches,
       oms.oms_orders,oms.oms_order_lines,oms.shopify_label_void_work,oms.channel_fulfillment_pushes,
@@ -243,6 +242,7 @@ describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owne
   async function allocation() {
     await pool.query(`INSERT INTO wms.package_allocation_source_lines VALUES(200,101,5,71,105,'customer_fulfillment',NULL,NULL,300);
       INSERT INTO wms.package_allocation_groups VALUES(201,1);
+      INSERT INTO wms.package_allocation_group_source_lines VALUES(201,200);
       INSERT INTO wms.package_allocation_plans VALUES(202,201,1,'proposed');
       INSERT INTO wms.package_allocation_package_bindings VALUES(203,201,'shipstation','12345');
       INSERT INTO wms.package_allocation_entries VALUES(204,202,201,200,203,5,'primary_transfer','package',1000,'stable-source','stable-entry');

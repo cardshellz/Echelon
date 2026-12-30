@@ -40,6 +40,8 @@ ALTER TABLE wms.physical_shipment_items ADD COLUMN label_replacement_source_item
 CREATE TABLE wms.package_allocation_source_lines(id bigint PRIMARY KEY,source_wms_shipment_item_id integer,source_quantity integer,
     order_item_id integer,product_variant_id integer,shipment_item_purpose text,replacement_for_order_item_id integer,
     correction_for_shipment_item_id integer,shipment_request_item_id bigint);
+CREATE TABLE wms.package_allocation_group_source_lines(package_allocation_group_id bigint,package_allocation_source_line_id bigint PRIMARY KEY);
+CREATE TABLE wms.package_allocation_plans(id bigint PRIMARY KEY,package_allocation_group_id bigint,plan_version integer,outcome text);
 CREATE TABLE wms.package_allocation_entries(id bigint PRIMARY KEY,package_allocation_plan_id bigint,package_allocation_group_id bigint,
     package_allocation_source_line_id bigint,package_allocation_package_binding_id bigint,quantity integer,allocation_kind text,target_kind text,shipping_provider_label_id bigint,allocation_key text,entry_key text);
 CREATE TABLE wms.physical_shipment_item_quantity_adjustments(
