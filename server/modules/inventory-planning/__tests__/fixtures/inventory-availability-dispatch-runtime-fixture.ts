@@ -36,6 +36,12 @@ CREATE TABLE wms.physical_shipment_items(
   quantity_shipped integer NOT NULL, shipment_item_purpose varchar(30) NOT NULL DEFAULT 'customer_fulfillment',
   replacement_for_order_item_id integer, correction_for_physical_shipment_item_id bigint, package_allocation_entry_id bigint
 );
+ALTER TABLE wms.physical_shipment_items ADD COLUMN label_replacement_source_item_id integer;
+CREATE TABLE wms.package_allocation_source_lines(id bigint PRIMARY KEY,source_wms_shipment_item_id integer,source_quantity integer,
+    order_item_id integer,product_variant_id integer,shipment_item_purpose text,replacement_for_order_item_id integer,
+    correction_for_shipment_item_id integer,shipment_request_item_id bigint);
+CREATE TABLE wms.package_allocation_entries(id bigint PRIMARY KEY,package_allocation_plan_id bigint,package_allocation_group_id bigint,
+    package_allocation_source_line_id bigint,package_allocation_package_binding_id bigint,quantity integer,allocation_kind text,target_kind text,shipping_provider_label_id bigint,allocation_key text,entry_key text);
 CREATE TABLE wms.physical_shipment_item_quantity_adjustments(
   id bigint PRIMARY KEY, physical_shipment_item_id bigint NOT NULL REFERENCES wms.physical_shipment_items
 );

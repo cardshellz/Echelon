@@ -51,6 +51,23 @@ function parse<T>(schema: z.ZodType<T>, value: unknown, entity: string): T {
  * fallbacks from the legacy ship path are deliberately not authorizing evidence.
  */
 export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispatchSourceOwner, CanonicalClaimDispatchSourcePreparationOwner {
+  /** Explicit repair mode never activates automatically in the shipment scheduler. */
+  constructor(private readonly reviewedHistorical = false) {}
+
+  async historicalProof(client: Parameters<CanonicalClaimDispatchSourceOwner["lockDispatchSource"]>[0]["client"],
+    command: import("@shared/types/inventory-availability-dispatch").CanonicalClaimDispatchCommand, locked: boolean) {
+    requireFact(this.reviewedHistorical && command.physicalShipmentId !== null && command.physicalShipmentItemId !== null,
+      "HISTORICAL_DISPATCH_PHYSICAL_MISSING", "Reviewed historical dispatch requires exact physical identity");
+    return assertWholeCarrierConfirmedPhysicalSource(client, { sourceShipmentItemId: command.sourceShipmentItemId,
+      orderItemId: command.orderItemId, productVariantId: command.productVariantId,
+      physicalShipmentItemId: command.physicalShipmentItemId, physicalShipmentId: command.physicalShipmentId,
+      quantity: Number(command.quantity) }, locked, true);
+  }
+
+  previewSourceForPreparation(input: Parameters<CanonicalClaimDispatchSourcePreparationOwner["lockSourceForPreparation"]>[0]):
+    Promise<CanonicalClaimDispatchPreparedSource> {
+    return this.readSourceForPreparation(input, false);
+  }
   async lockDispatchSource(input: Parameters<CanonicalClaimDispatchSourceOwner["lockDispatchSource"]>[0]):
     Promise<Omit<CanonicalClaimDispatchEvidence["source"], "dispatchedQuantity">> {
     const command = parse(canonicalClaimDispatchCommandSchema, input.command, "command");
@@ -66,22 +83,31 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
 
   async lockSourceForPreparation(input: Parameters<CanonicalClaimDispatchSourcePreparationOwner["lockSourceForPreparation"]>[0]):
     Promise<CanonicalClaimDispatchPreparedSource> {
+    return this.readSourceForPreparation(input, true);
+  }
+
+  private async readSourceForPreparation(input: Parameters<CanonicalClaimDispatchSourcePreparationOwner["lockSourceForPreparation"]>[0],
+    locked: boolean): Promise<CanonicalClaimDispatchPreparedSource> {
     const command = parse(canonicalClaimDispatchSourceRequestSchema, input.request, "sourceRequest");
     const { client } = input;
+    const lock = locked ? " FOR UPDATE" : "";
     const settings = await client.query("SELECT current_setting('transaction_isolation') AS isolation, current_setting('transaction_read_only') AS read_only");
-    requireFact(settings.rows.length === 1 && settings.rows[0].isolation === "serializable" && settings.rows[0].read_only === "off",
-      "WMS_DISPATCH_TRANSACTION_REQUIRED", "Dispatch source locks require the caller's SERIALIZABLE read-write transaction");
+    requireFact(settings.rows.length === 1 && settings.rows[0].isolation === "serializable" && settings.rows[0].read_only === (locked ? "off" : "on"),
+      "WMS_DISPATCH_TRANSACTION_REQUIRED", "Dispatch source requires the caller's matching SERIALIZABLE transaction");
 
     const order = parse(orderSchema, (await client.query(`SELECT id, warehouse_id, warehouse_status, on_hold, order_edit_operation_id,
-      (cancelled_at IS NOT NULL) AS cancelled FROM wms.orders WHERE id=$1 FOR UPDATE`, [command.orderId])).rows[0], "order");
+      (cancelled_at IS NOT NULL) AS cancelled FROM wms.orders WHERE id=$1${lock}`, [command.orderId])).rows[0], "order");
     requireFact(order.id === command.orderId && order.warehouse_id !== null,
       "WMS_DISPATCH_IDENTITY_MISMATCH", "Order must belong to an explicit dispatch warehouse");
     requireFact(!order.cancelled && order.warehouse_status !== "cancelled", "WMS_DISPATCH_CANCELLED", "Cancelled orders cannot dispatch picked custody");
     requireFact(order.on_hold === 0 && order.order_edit_operation_id == null && order.warehouse_status !== "on_hold", "WMS_DISPATCH_HELD", "The order is held");
     requireFact(!["exception", "awaiting_3pl"].includes(order.warehouse_status), "WMS_DISPATCH_NOT_AUTHORIZED", "Order requires review or external custody authority");
 
+    if (this.reviewedHistorical) requireFact(["shipped", "completed"].includes(order.warehouse_status),
+      "HISTORICAL_DISPATCH_ORDER_NOT_TERMINAL", "Historical settlement cannot touch current warehouse work");
+
     const item = parse(itemSchema, (await client.query(`SELECT id, order_id, product_id, status, on_hold, requires_shipping
-      FROM wms.order_items WHERE id=$1 FOR UPDATE`, [command.orderItemId])).rows[0], "orderItem");
+      FROM wms.order_items WHERE id=$1${lock}`, [command.orderItemId])).rows[0], "orderItem");
     // Legacy product_id may be a base-product ID, a variant ID, or null:
     // claim.repository.loadOrder resolves SKU and accepts both identities, while
     // persistCanonicalWmsPickProgress never rewrites this historical hint. The
@@ -94,7 +120,7 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
 
     const header = parse(headerSchema, (await client.query(`SELECT id, order_id, status, held, requires_review, shipment_purpose,
       replaces_shipment_id, (cancelled_at IS NOT NULL) AS cancelled, (voided_at IS NOT NULL) AS voided
-      FROM wms.outbound_shipments WHERE id=$1 FOR UPDATE`, [command.outboundShipmentId])).rows[0], "shipment");
+      FROM wms.outbound_shipments WHERE id=$1${lock}`, [command.outboundShipmentId])).rows[0], "shipment");
     requireFact(header.id === command.outboundShipmentId && header.order_id === command.orderId,
       "WMS_DISPATCH_IDENTITY_MISMATCH", "Source shipment belongs to another order");
     await assertShipmentNotRetiredPg(client, command.outboundShipmentId, command.sourceShipmentItemId);
@@ -105,7 +131,7 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
 
     const source = parse(sourceSchema, (await client.query(`SELECT id, shipment_id, order_item_id, product_variant_id, qty,
       from_location_id, shipment_item_purpose, replacement_for_order_item_id, correction_for_shipment_item_id, provider_membership_state
-      FROM wms.outbound_shipment_items WHERE id=$1 FOR UPDATE`, [command.sourceShipmentItemId])).rows[0], "sourceItem");
+      FROM wms.outbound_shipment_items WHERE id=$1${lock}`, [command.sourceShipmentItemId])).rows[0], "sourceItem");
     requireFact(source.id === command.sourceShipmentItemId && source.shipment_id === command.outboundShipmentId
       && source.order_item_id === command.orderItemId && source.product_variant_id === command.productVariantId,
     "WMS_DISPATCH_IDENTITY_MISMATCH", "Source identity differs from the exact command");
@@ -114,12 +140,24 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
       && source.correction_for_shipment_item_id === null && source.provider_membership_state === "authoritative",
     "WMS_DISPATCH_NOT_AUTHORIZED", "Source requires authoritative ordinary customer membership without replacement or correction");
 
-    // Source FOR UPDATE blocks insertion of a new legacy-linked physical item via
-    // its FK key-share lock. Existing physical facts are bound exactly, not guessed
-    // from tracking or the physical header's compatibility request pointer.
-    const physicalRows = await client.query(`SELECT id::text AS id, physical_shipment_id::text AS physical_shipment_id
-      FROM wms.physical_shipment_items WHERE legacy_wms_shipment_item_id=$1 ORDER BY id LIMIT 2`, [source.id]);
+    // Source FOR UPDATE fences direct physical source insertion. Allocated
+    // physical rows use a different immutable FK, so resolve every provenance
+    // type here and lock the selected current group before authorizing. Never
+    // treat a NULL legacy pointer as absence of physical shipment evidence.
+    const physicalRows = await client.query(`SELECT id::text, physical_shipment_id::text
+        FROM (
+          SELECT item.id,item.physical_shipment_id FROM wms.physical_shipment_items item WHERE item.legacy_wms_shipment_item_id=$1
+          UNION ALL
+          SELECT item.id,item.physical_shipment_id FROM wms.physical_shipment_items item WHERE item.label_replacement_source_item_id=$1
+          UNION ALL
+          SELECT item.id,item.physical_shipment_id FROM wms.package_allocation_source_lines allocation
+          JOIN wms.package_allocation_entries entry ON entry.package_allocation_source_line_id=allocation.id
+          JOIN wms.physical_shipment_items item ON item.package_allocation_entry_id=entry.id
+          WHERE allocation.source_wms_shipment_item_id=$1
+        ) physical ORDER BY id LIMIT 2`, [source.id]);
     requireFact(physicalRows.rows.length <= 1, "WMS_DISPATCH_PHYSICAL_CONFLICT", "Multiple physical items claim the same source");
+    if (this.reviewedHistorical) requireFact(physicalRows.rows.length === 1,
+      "HISTORICAL_DISPATCH_PHYSICAL_MISSING", "Historical settlement requires one exact persisted physical item");
     let physicalQuantity: string | null = null;
     let physicalShipmentId: string | null = null;
     let physicalShipmentItemId: string | null = null;
@@ -128,24 +166,30 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
       physicalShipmentId = identity.physical_shipment_id;
       physicalShipmentItemId = identity.id;
       const physicalHeader = parse(physicalHeaderSchema, (await client.query(`SELECT id::text AS id, status
-        FROM wms.physical_shipments WHERE id=$1::bigint FOR UPDATE`, [identity.physical_shipment_id])).rows[0], "physicalShipment");
+        FROM wms.physical_shipments WHERE id=$1::bigint${lock}`, [identity.physical_shipment_id])).rows[0], "physicalShipment");
       const physicalItem = parse(physicalItemSchema, (await client.query(`SELECT id::text AS id, physical_shipment_id::text AS physical_shipment_id,
         legacy_wms_shipment_item_id, wms_order_item_id, product_variant_id, quantity_shipped, shipment_item_purpose,
         replacement_for_order_item_id, correction_for_physical_shipment_item_id::text AS correction_for_physical_shipment_item_id,
         package_allocation_entry_id::text AS package_allocation_entry_id
-        FROM wms.physical_shipment_items WHERE id=$1::bigint FOR UPDATE`, [identity.id])).rows[0], "physicalItem");
+        FROM wms.physical_shipment_items WHERE id=$1::bigint${lock}`, [identity.id])).rows[0], "physicalItem");
       requireFact(physicalHeader.id === identity.physical_shipment_id && physicalHeader.status === "shipped"
         && physicalItem.id === identity.id && physicalItem.physical_shipment_id === physicalHeader.id
-        && physicalItem.legacy_wms_shipment_item_id === source.id && physicalItem.wms_order_item_id === item.id
+        && ((physicalItem.legacy_wms_shipment_item_id === source.id && physicalItem.package_allocation_entry_id === null)
+          || (physicalItem.legacy_wms_shipment_item_id === null && physicalItem.package_allocation_entry_id !== null))
+        && physicalItem.wms_order_item_id === item.id
         && physicalItem.product_variant_id === command.productVariantId && physicalItem.quantity_shipped === source.qty
         && physicalItem.shipment_item_purpose === "customer_fulfillment" && physicalItem.replacement_for_order_item_id === null
-        && physicalItem.correction_for_physical_shipment_item_id === null && physicalItem.package_allocation_entry_id === null,
+        && physicalItem.correction_for_physical_shipment_item_id === null,
       "WMS_DISPATCH_PHYSICAL_CONFLICT", "Physical source lineage, purpose, state or quantity does not match the complete outbound source");
       // Migration182's adjustment validator takes this same physical item lock.
       // Read after locking; do not use the positive-only effective view, which
       // hides fully corrected items. Correction reconciliation is a separate path.
       const adjustments = await client.query("SELECT physical_shipment_item_id FROM wms.physical_shipment_item_quantity_adjustments WHERE physical_shipment_item_id=$1::bigint LIMIT 1", [identity.id]);
       requireFact(adjustments.rows.length === 0, "WMS_DISPATCH_PHYSICAL_CORRECTION", "Corrected physical evidence needs explicit inventory reconciliation before dispatch");
+      if (this.reviewedHistorical || physicalItem.package_allocation_entry_id !== null) await assertWholeCarrierConfirmedPhysicalSource(client, {
+        sourceShipmentItemId: source.id, orderItemId: item.id, productVariantId: command.productVariantId,
+        physicalShipmentItemId: identity.id, physicalShipmentId: identity.physical_shipment_id, quantity: source.qty,
+      }, locked, this.reviewedHistorical);
       physicalQuantity = String(physicalItem.quantity_shipped);
     }
     const preparedSourceSchema = canonicalClaimDispatchEvidenceSchema.shape.source.innerType().extend({ warehouseLocationId: id.nullable() })
@@ -181,4 +225,107 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
     [locationId, request.sourceShipmentItemId, request.outboundShipmentId, request.orderItemId, request.productVariantId, request.quantity]);
     requireFact(result.rowCount === 1, "WMS_DISPATCH_SOURCE_BIN_CHANGED", "Exact source bin could not be assigned from proved claim custody");
   }
+}
+/**
+ * Commercial-label materialization is NOT carrier possession. Only
+ * an unadjusted, whole-source, current allocation with positive current carrier
+ * evidence is eligible. Never post an aggregate or split source under a guessed
+ * physical item identity. The same guard protects normal carrier dispatch and reviewed repair.
+ */
+async function assertWholeCarrierConfirmedPhysicalSource(
+  client: Parameters<CanonicalClaimDispatchSourceOwner["lockDispatchSource"]>[0]["client"],
+  ids: { sourceShipmentItemId: number; orderItemId: number; productVariantId: number;
+    physicalShipmentItemId: string; physicalShipmentId: string; quantity: number },
+  locked: boolean, historical: boolean,
+) {
+  const physical = (await client.query(`SELECT item.package_allocation_entry_id::text AS entry_id,
+      item.label_replacement_source_item_id, item.legacy_wms_shipment_item_id, item.shipment_request_item_id::text,
+      package.provider, package.provider_physical_shipment_id, package.tracking_number
+    FROM wms.physical_shipment_items item JOIN wms.physical_shipments package ON package.id=item.physical_shipment_id
+    WHERE item.id=$1 AND package.id=$2`, [ids.physicalShipmentItemId, ids.physicalShipmentId])).rows[0];
+  requireFact(!!physical && physical.label_replacement_source_item_id === null,
+    "WMS_DISPATCH_REPLACED_SOURCE", "Replacement lineage requires separate explicit reconciliation");
+  let allocation: Record<string, unknown> | null = null;
+  if (historical) {
+    const correction = await client.query(`SELECT id FROM wms.physical_shipment_items
+      WHERE correction_for_physical_shipment_item_id=$1 OR replacement_for_order_item_id=$2 LIMIT 1`,
+      [ids.physicalShipmentItemId, ids.orderItemId]);
+    requireFact(correction.rows.length === 0, "WMS_DISPATCH_PHYSICAL_CORRECTION",
+      "Related replacement or correction requires explicit historical reconciliation");
+  }
+  if (physical.entry_id !== null) {
+    const candidates = (await client.query(`SELECT entry.id::text, entry.package_allocation_plan_id::text AS plan_id, entry.quantity, entry.allocation_kind, entry.target_kind,
+        source.source_wms_shipment_item_id, source.source_quantity, source.order_item_id, source.product_variant_id,
+        source.shipment_item_purpose, source.replacement_for_order_item_id, source.correction_for_shipment_item_id,
+        source.shipment_request_item_id::text, plan.outcome, plan.plan_version, grp.current_version,
+        current_plan.id::text AS current_plan_id, current_entry.id::text AS current_entry_id,
+        current_entry.shipping_provider_label_id::text AS current_label_id,
+        binding.provider, binding.provider_physical_shipment_id, entry.shipping_provider_label_id::text,
+        (SELECT count(*)::integer FROM wms.package_allocation_entries sibling
+          WHERE sibling.package_allocation_plan_id=entry.package_allocation_plan_id
+            AND sibling.package_allocation_source_line_id=entry.package_allocation_source_line_id) AS source_entry_count,
+        (SELECT count(*)::integer FROM wms.package_allocation_entries current_sibling
+          WHERE current_sibling.package_allocation_plan_id=current_plan.id
+            AND current_sibling.package_allocation_source_line_id=entry.package_allocation_source_line_id) AS current_source_entry_count
+      FROM wms.package_allocation_entries entry
+      JOIN wms.package_allocation_source_lines source ON source.id=entry.package_allocation_source_line_id
+      JOIN wms.package_allocation_plans plan ON plan.id=entry.package_allocation_plan_id
+      JOIN wms.package_allocation_groups grp ON grp.id=entry.package_allocation_group_id
+        AND grp.id=plan.package_allocation_group_id
+      JOIN wms.package_allocation_plans current_plan ON current_plan.package_allocation_group_id=grp.id
+        AND current_plan.plan_version=grp.current_version AND current_plan.outcome='proposed'
+      -- Commercial materialization may retain an immutable originating entry
+      -- after a carrier-only plan revision. Require exact stable-entry/binding
+      -- conservation in the CURRENT plan, not rewriting the original FK.
+      JOIN wms.package_allocation_entries current_entry ON current_entry.package_allocation_plan_id=current_plan.id
+        AND current_entry.package_allocation_group_id=grp.id
+        AND current_entry.package_allocation_source_line_id=entry.package_allocation_source_line_id
+        AND current_entry.allocation_key=entry.allocation_key AND current_entry.entry_key=entry.entry_key
+        AND current_entry.package_allocation_package_binding_id=entry.package_allocation_package_binding_id
+        AND current_entry.quantity=entry.quantity AND current_entry.allocation_kind=entry.allocation_kind
+        AND current_entry.target_kind=entry.target_kind
+      JOIN wms.package_allocation_package_bindings binding ON binding.id=entry.package_allocation_package_binding_id
+        AND binding.package_allocation_group_id=grp.id
+      WHERE entry.id=$1 LIMIT 2${locked ? " FOR UPDATE OF grp" : ""}`, [physical.entry_id])).rows;
+    allocation = candidates.length === 1 ? candidates[0] : null;
+    requireFact(!!allocation && Number(allocation.plan_version) <= Number(allocation.current_version) && allocation.outcome === "proposed"
+      && allocation.allocation_kind === "primary_transfer" && allocation.target_kind === "package"
+      && allocation.source_entry_count === 1 && allocation.current_source_entry_count === 1 && allocation.quantity === ids.quantity && allocation.source_quantity === ids.quantity
+      && allocation.source_wms_shipment_item_id === ids.sourceShipmentItemId && allocation.order_item_id === ids.orderItemId
+      && allocation.product_variant_id === ids.productVariantId && allocation.shipment_item_purpose === "customer_fulfillment"
+      && allocation.replacement_for_order_item_id === null && allocation.correction_for_shipment_item_id === null
+      && (allocation.shipment_request_item_id === null || allocation.shipment_request_item_id === physical.shipment_request_item_id)
+      && allocation.provider === physical.provider && allocation.provider_physical_shipment_id === physical.provider_physical_shipment_id,
+    "WMS_DISPATCH_ALLOCATION_CONFLICT", "Only a current one-to-one complete primary allocation may settle a legacy source");
+  } else requireFact(physical.legacy_wms_shipment_item_id === ids.sourceShipmentItemId,
+    "HISTORICAL_DISPATCH_PHYSICAL_MISSING", "No exact direct or primary allocation source exists");
+
+  // During normal dispatch the command is leased/processing, not yet succeeded.
+  // A completed command can still provide current positive proof. Reviewed
+  // history requires a completed command so it never competes with a pending
+  // provider replay. Commercial label-only records do not authorize custody.
+  // Lock the event to fence new FK matches, the label to fence void/supersession,
+  // and the command to pin its status until the inventory transaction commits.
+  const carrier = await client.query(`SELECT label.id::text AS label_id, event.id::text AS event_id, command.id::text AS command_id
+    FROM wms.shipping_provider_labels label
+    JOIN wms.carrier_dispatch_commands command ON command.shipping_provider_label_id=label.id
+    JOIN wms.carrier_tracking_events event ON event.id=command.carrier_tracking_event_id
+    JOIN wms.carrier_tracking_event_matches matched ON matched.carrier_tracking_event_id=event.id
+      AND matched.shipping_provider_label_id=label.id AND matched.match_status='matched'
+    WHERE label.provider=$1 AND label.provider_label_id=$2 AND label.tracking_number=$3
+      AND label.label_status='active' AND label.voided_at IS NULL AND label.label_direction='outbound'
+      AND event.dispatch_evidence='confirmed'
+      AND event.normalized_tracking_number=label.normalized_tracking_number
+      AND (command.status='succeeded' OR (${historical ? "FALSE" : "command.status='processing' AND command.lease_expires_at>NOW()"}))
+      AND matched.id=(SELECT current_match.id FROM wms.carrier_tracking_event_matches current_match
+        WHERE current_match.carrier_tracking_event_id=event.id ORDER BY current_match.created_at DESC,current_match.id DESC LIMIT 1)
+    ORDER BY event.id LIMIT 2${locked ? " FOR UPDATE OF label,event,command" : ""}`,
+  [physical.provider, physical.provider_physical_shipment_id, physical.tracking_number]);
+  requireFact(carrier.rows.length === 1, "WMS_DISPATCH_CARRIER_PROOF_REQUIRED",
+    "Commercial shipment or label is not enough: one exact current matched carrier possession event is required");
+  requireFact(allocation === null || ((allocation.shipping_provider_label_id === null
+    || allocation.shipping_provider_label_id === carrier.rows[0].label_id) &&
+    (allocation.current_label_id === null || allocation.current_label_id === carrier.rows[0].label_id)),
+  "WMS_DISPATCH_ALLOCATION_CONFLICT", "Allocated label and carrier proof differ");
+  return { physical, allocation, carrier: carrier.rows[0] };
 }

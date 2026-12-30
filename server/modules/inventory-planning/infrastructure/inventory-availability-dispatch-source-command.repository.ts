@@ -4,7 +4,7 @@ import { canonicalJson } from "@shared/utils/canonical-json";
 import { canonicalClaimDispatchCommandSchema, type CanonicalClaimDispatchCommand } from "@shared/types/inventory-availability-dispatch";
 import type { CanonicalClaimTransactionClient } from "../application/canonical-claim-inventory.port";
 import type { CanonicalClaimDispatchSourceCommandResolver, CanonicalClaimDispatchSourcePreparationOwner,
-  CanonicalClaimDispatchSourceRequest } from "../application/inventory-availability-dispatch-source-command.port";
+  CanonicalClaimDispatchSourceRequest, CanonicalClaimDispatchPreparedSource } from "../application/inventory-availability-dispatch-source-command.port";
 import { canonicalClaimDispatchCommandHash, validateCanonicalClaimDispatchReplay } from "../domain/inventory-availability-dispatch";
 import { assertCanonicalClaimDispatchSourceIdentity, canonicalClaimDispatchSourceKey, canonicalClaimDispatchSourceRequestSchema,
   CanonicalClaimDispatchSourceCommandError, selectCanonicalClaimDispatchPickedOwner } from "../domain/inventory-availability-dispatch-source-command";
@@ -44,34 +44,48 @@ export class PostgresCanonicalClaimDispatchSourceCommandResolver implements Cano
   constructor(private readonly sourceOwner: CanonicalClaimDispatchSourcePreparationOwner) {}
 
   async resolve(client: CanonicalClaimTransactionClient, rawRequest: CanonicalClaimDispatchSourceRequest): Promise<CanonicalClaimDispatchCommand> {
+    return (await this.resolveSource(client, rawRequest, true)).command;
+  }
+
+  /** Read-only plan preparation uses the same source and picked-lineage predicates. */
+  async preview(client: CanonicalClaimTransactionClient, rawRequest: CanonicalClaimDispatchSourceRequest):
+    Promise<{ command: CanonicalClaimDispatchCommand; source: Omit<import("@shared/types/inventory-availability-dispatch").CanonicalClaimDispatchEvidence["source"], "dispatchedQuantity"> | null }> {
+    const result = await this.resolveSource(client, rawRequest, false);
+    return { command: result.command, source: result.source ? { ...result.source, warehouseLocationId: result.command.warehouseLocationId } : null };
+  }
+
+  private async resolveSource(client: CanonicalClaimTransactionClient, rawRequest: CanonicalClaimDispatchSourceRequest, locked: boolean):
+    Promise<{ command: CanonicalClaimDispatchCommand; source: CanonicalClaimDispatchPreparedSource | null }> {
     const request = parse(canonicalClaimDispatchSourceRequestSchema, rawRequest);
     const settings = (await client.query("SELECT current_setting('transaction_isolation') AS isolation, current_setting('transaction_read_only') AS read_only")).rows;
-    if (settings.length !== 1 || settings[0].isolation !== "serializable" || settings[0].read_only !== "off") {
-      fail("CLAIM_DISPATCH_SOURCE_TRANSACTION_REQUIRED", "Source preparation requires the caller's SERIALIZABLE read-write transaction");
+    if (settings.length !== 1 || settings[0].isolation !== "serializable" || settings[0].read_only !== (locked ? "off" : "on")) {
+      fail("CLAIM_DISPATCH_SOURCE_TRANSACTION_REQUIRED", "Source preparation requires the caller's matching SERIALIZABLE transaction");
     }
-    const replay = await resolveReplay(client, request);
-    if (replay) return replay;
+    const replay = await resolveReplay(client, request, locked);
+    if (replay) return { command: replay, source: null };
 
     const authority = (await client.query(`SELECT authority, activation_run_id::text, revision::text
-      FROM inventory.availability_runtime_authority WHERE singleton_key=true FOR SHARE`)).rows[0];
+      FROM inventory.availability_runtime_authority WHERE singleton_key=true${locked ? " FOR SHARE" : ""}`)).rows[0];
     if (!authority || authority.authority !== "canonical" || !bigintId.safeParse(authority.activation_run_id).success
       || !bigintId.safeParse(authority.revision).success) {
       fail("CANONICAL_AUTHORITY_NOT_ACTIVE", "New source dispatch requires committed canonical authority");
     }
-    const source = await this.sourceOwner.lockSourceForPreparation({ client, request });
+    if (!locked && !this.sourceOwner.previewSourceForPreparation) fail("CLAIM_DISPATCH_PREVIEW_UNAVAILABLE", "The source owner cannot provide read-only evidence");
+    const source = locked ? await this.sourceOwner.lockSourceForPreparation({ client, request })
+      : await this.sourceOwner.previewSourceForPreparation!({ client, request });
     await assertNoOpenPickCorrectionPg(client, request.orderItemId);
-    const picked = selectCanonicalClaimDispatchPickedOwner(request, source, await loadPickedOwnership(client, request));
-    if (source.warehouseLocationId === null) {
+    const picked = selectCanonicalClaimDispatchPickedOwner(request, source, await loadPickedOwnership(client, request, locked));
+    if (locked && source.warehouseLocationId === null) {
       await this.sourceOwner.bindSourceLocation({ client, request, warehouseLocationId: picked.warehouseLocationId });
     }
-    return parse(canonicalClaimDispatchCommandSchema, { ...request,
+    return { source, command: parse(canonicalClaimDispatchCommandSchema, { ...request,
       claimId: picked.claimId, warehouseId: picked.warehouseId, warehouseLocationId: picked.warehouseLocationId,
       physicalShipmentId: source.physicalShipmentId, physicalShipmentItemId: source.physicalShipmentItemId,
-      idempotencyKey: canonicalClaimDispatchSourceKey(request.sourceShipmentItemId) });
+      idempotencyKey: canonicalClaimDispatchSourceKey(request.sourceShipmentItemId) }) };
   }
 }
 
-async function resolveReplay(client: CanonicalClaimTransactionClient, request: CanonicalClaimDispatchSourceRequest): Promise<CanonicalClaimDispatchCommand | null> {
+async function resolveReplay(client: CanonicalClaimTransactionClient, request: CanonicalClaimDispatchSourceRequest, locked: boolean): Promise<CanonicalClaimDispatchCommand | null> {
   // The source lookup also recovers a dispatch made through an older exact-command
   // caller with a different key. It never creates a second command for that source.
   const rows = (await client.query(`SELECT command.id::text, command.claim_id::text, command.order_id, command.command_type,
@@ -80,7 +94,7 @@ async function resolveReplay(client: CanonicalClaimTransactionClient, request: C
     WHERE command.idempotency_key=$1 OR EXISTS (
       SELECT 1 FROM inventory.availability_claim_dispatch_receipts receipt
       WHERE receipt.command_id=command.id AND receipt.source_shipment_item_id=$2)
-    ORDER BY command.id LIMIT 2 FOR SHARE OF command`,
+    ORDER BY command.id LIMIT 2${locked ? " FOR SHARE OF command" : ""}`,
   [canonicalClaimDispatchSourceKey(request.sourceShipmentItemId), request.sourceShipmentItemId])).rows;
   if (rows.length === 0) return null;
   if (rows.length !== 1) fail("CLAIM_DISPATCH_SOURCE_REPLAY_CONFLICT", "Source identity and stable key resolve to different commands");
@@ -109,26 +123,26 @@ async function resolveReplay(client: CanonicalClaimTransactionClient, request: C
   return command;
 }
 
-async function loadPickedOwnership(client: CanonicalClaimTransactionClient, request: CanonicalClaimDispatchSourceRequest): Promise<unknown> {
+async function loadPickedOwnership(client: CanonicalClaimTransactionClient, request: CanonicalClaimDispatchSourceRequest, locked: boolean): Promise<unknown> {
   const claims = bounded((await client.query(`SELECT id::text, order_id AS "orderId", status
-    FROM inventory.availability_claims WHERE order_id=$1 ORDER BY id LIMIT $2 FOR UPDATE`,
+    FROM inventory.availability_claims WHERE order_id=$1 ORDER BY id LIMIT $2${locked ? " FOR UPDATE" : ""}`,
   [request.orderId, MAX_CLAIMS + 1])).rows, MAX_CLAIMS);
   const claimIds = claims.map((row) => parse(z.object({ id: bigintId }).passthrough(), row).id);
   const lines = bounded((await client.query(`SELECT id::text, claim_id::text AS "claimId", order_item_id AS "orderItemId",
       target_variant_id AS "targetVariantId", picked_target_qty::text AS "pickedQty"
     FROM inventory.availability_claim_lines WHERE claim_id=ANY($1::bigint[]) AND order_item_id=$2
-    ORDER BY claim_id,id LIMIT $3 FOR UPDATE`, [claimIds, request.orderItemId, MAX_ROWS + 1])).rows);
+    ORDER BY claim_id,id LIMIT $3${locked ? " FOR UPDATE" : ""}`, [claimIds, request.orderItemId, MAX_ROWS + 1])).rows);
   const lineIds = lines.map((row) => parse(z.object({ id: bigintId }).passthrough(), row).id);
   const resources = bounded((await client.query(`SELECT id::text, claim_id::text AS "claimId", claim_line_id::text AS "claimLineId",
       warehouse_id AS "warehouseId", warehouse_location_id AS "warehouseLocationId", source_variant_id AS "sourceVariantId",
       picked_qty::text AS "pickedQty"
     FROM inventory.availability_claim_resources WHERE claim_line_id=ANY($1::bigint[]) AND consumer_operation_key IS NULL
-    ORDER BY id LIMIT $2 FOR UPDATE`, [lineIds, MAX_ROWS + 1])).rows);
+    ORDER BY id LIMIT $2${locked ? " FOR UPDATE" : ""}`, [lineIds, MAX_ROWS + 1])).rows);
   const resourceIds = resources.map((row) => parse(z.object({ id: bigintId }).passthrough(), row).id);
   const lots = bounded((await client.query(`SELECT id::text, claim_id::text AS "claimId", claim_resource_id::text AS "claimResourceId",
       picked_qty::text AS "pickedQty"
     FROM inventory.availability_claim_lot_allocations WHERE claim_resource_id=ANY($1::bigint[])
-    ORDER BY id LIMIT $2 FOR UPDATE`, [resourceIds, MAX_ROWS + 1])).rows);
+    ORDER BY id LIMIT $2${locked ? " FOR UPDATE" : ""}`, [resourceIds, MAX_ROWS + 1])).rows);
   const picks = bounded((await client.query(`SELECT pick.id::text, pick.claim_id::text AS "claimId", pick.claim_line_id::text AS "claimLineId",
       pick.claim_resource_id::text AS "claimResourceId", pick.claim_lot_allocation_id::text AS "claimLotAllocationId", pick.quantity::text,
       COALESCE((SELECT sum(reversal.quantity) FROM inventory.availability_claim_pick_movements reversal
@@ -136,7 +150,7 @@ async function loadPickedOwnership(client: CanonicalClaimTransactionClient, requ
       COALESCE((SELECT sum(dispatch.quantity) FROM inventory.availability_claim_dispatch_movements dispatch
         WHERE dispatch.pick_movement_id=pick.id),0)::text AS "dispatchedQuantity"
     FROM inventory.availability_claim_pick_movements pick WHERE pick.claim_resource_id=ANY($1::bigint[]) AND pick.movement_type='pick'
-    ORDER BY pick.id LIMIT $2 FOR UPDATE OF pick`, [resourceIds, MAX_ROWS + 1])).rows);
+    ORDER BY pick.id LIMIT $2${locked ? " FOR UPDATE OF pick" : ""}`, [resourceIds, MAX_ROWS + 1])).rows);
   return { claims, lines, resources, lots, picks };
 }
 import { assertNoOpenPickCorrectionPg } from "../../wms/pick-corrections-and-holds.api";
