@@ -1359,11 +1359,137 @@ async function probeUntil(step: () => Promise<void>, done: () => boolean): Promi
   }
 }
 
+type LockWindowSample = {
+  at: string;
+  pid: number;
+  mode: string | null;
+  relation: string | null;
+  locktype: string | null;
+  granted: boolean | null;
+  waitstart: string | null;
+  wait_event_type: string | null;
+  wait_event: string | null;
+  blockers: number[];
+};
+
+const SIZE_LOCK = "catalog.product_variants ShareRowExclusiveLock";
+const VENDOR_LOCK = "dropship.dropship_vendors ShareRowExclusiveLock";
+const BACKFILL_LOCK = "dropship.dropship_vendor_selection_rule_set_revisions RowExclusiveLock";
+
+/** Observe server time, lock requests/grants and actual blockers together. A
+ * transactionid wait (converted vendor FK row) need not name a relation.
+ * pg_blocking_pids includes queued soft blockers as well as granted holders. */
+async function readLockWindowSample(client: PoolClient, pids: number[]): Promise<LockWindowSample[]> {
+  const result = await client.query<LockWindowSample>(`WITH sampled AS MATERIALIZED (SELECT clock_timestamp()::text AS at)
+    SELECT sampled.at, a.pid, l.mode, n.nspname || '.' || c.relname AS relation,
+      l.locktype, l.granted, l.waitstart::text, a.wait_event_type, a.wait_event,
+      CASE WHEN a.wait_event_type = 'Lock' OR l.granted = false THEN pg_blocking_pids(a.pid) ELSE ARRAY[]::int[] END AS blockers
+    FROM sampled CROSS JOIN pg_stat_activity a
+    LEFT JOIN pg_locks l ON l.pid=a.pid AND (a.pid=$2 OR NOT l.granted)
+    LEFT JOIN pg_class c ON c.oid=l.relation
+    LEFT JOIN pg_namespace n ON n.oid=c.relnamespace
+    WHERE a.pid=ANY($1::int[])`, [pids, pids[0]]);
+  return result.rows;
+}
+
+function earlyLockEvidence(rows: LockWindowSample[], migrationPid: number, windows: Map<number, string>, opened = new Set<string>()) {
+  const locks = rows.filter(row => row.pid === migrationPid);
+  // The concurrent writers may briefly contend with each other for physical
+  // page extension. That still counts as raw elapsed time, not a migration
+  // lock. Follow hard and soft blocker chains (including transactionid waits)
+  // instead of treating every PostgreSQL lock event as a migration blocker.
+  const reachesMigrationOrUnknown = (pid: number, visited = new Set<number>()): boolean => {
+    if (pid === migrationPid) return true;
+    if (visited.has(pid)) return true;
+    visited.add(pid);
+    const observed = rows.filter(row => row.pid === pid);
+    if (!observed.length) return true;
+    const blockers = [...new Set(observed.flatMap(row => row.blockers))];
+    if (!blockers.length && observed.some(row => row.granted === false || row.wait_event_type === "Lock")) return true;
+    return blockers.some(blocker => reachesMigrationOrUnknown(blocker, new Set(visited)));
+  };
+  return rows.filter(row => windows.has(row.pid)
+    && (row.wait_event_type === "Lock" || row.granted === false)
+    && row.wait_event !== "extend" && row.locktype !== "extend"
+    && !opened.has(windows.get(row.pid)!)
+    && !locks.some(lock => lock.relation + " " + lock.mode === windows.get(row.pid))
+    // Missing attribution for a sampled policy wait is inconclusive, not pass.
+    && (!row.blockers.length || row.blockers.some(blocker => reachesMigrationOrUnknown(blocker))));
+}
+
+/** Outside-window latency is independent of whether the DB held a lock. */
+function slowBeforeWindow(probes: Probe[], opened: number, sampleSlack: number, budget: number) {
+  return probes.filter(probe => Math.min(probe.end, opened - sampleSlack) - probe.start > budget);
+}
+
 describeDatabase.sequential("picks migration: lock windows on 30,000 sizes (PostgreSQL)", () => {
   /** A probe that started this long before a window opened must not have waited (sampling granularity). */
   const SAMPLE_SLACK_MS = 50;
   /** The most a probe outside a lock window may take under the file's load. */
   const UNBLOCKED_MS = 500;
+
+  it("observes a real early vendor blocker before release, not a slow commit", async () => {
+    const db = await createPicksDatabase([selectionOracleSeedSql, conversionEdgeSeedSql]);
+    const blocker = await db.pool.connect();
+    const writer = await db.pool.connect();
+    const sampler = await db.pool.connect();
+    try {
+      const pid = await backendPid(blocker);
+      const writerPid = await backendPid(writer);
+      const windows = new Map([[writerPid, VENDOR_LOCK]]);
+      await blocker.query("BEGIN");
+      await blocker.query("LOCK TABLE dropship.dropship_vendors IN SHARE MODE");
+      const writing = provisionVendorShaped(writer, 310);
+      let early: LockWindowSample[] = [];
+      try {
+        await waitFor(async () => {
+          early = earlyLockEvidence(await readLockWindowSample(sampler, [pid, writerPid]), pid, windows);
+          return early.some(row => row.pid === writerPid && row.blockers.includes(pid) && row.granted === false);
+        }, "unconverted writer blocked by early migration-shaped lock");
+        expect(early).toEqual(expect.arrayContaining([expect.objectContaining({
+          pid: writerPid, blockers: expect.arrayContaining([pid]), granted: false,
+          locktype: "relation", waitstart: expect.any(String),
+        })]));
+      } finally {
+        await blocker.query("ROLLBACK");
+        await writing;
+      }
+      await blocker.query("BEGIN");
+      await blocker.query("SELECT id FROM dropship.dropship_vendors WHERE id=310 FOR KEY SHARE");
+      const rowWriting = provisionVendorShaped(writer, 310);
+      try {
+        await waitFor(async () => {
+          early = earlyLockEvidence(await readLockWindowSample(sampler, [pid, writerPid]), pid, windows);
+          return early.some(row => row.pid === writerPid && row.blockers.includes(pid) && row.locktype === "transactionid");
+        }, "early foreign-key row blocker");
+      } finally {
+        await blocker.query("ROLLBACK");
+        await rowWriting;
+      }
+      const slowWal: LockWindowSample = {
+        pid: writerPid, at: new Date().toISOString(), wait_event_type: "IO", wait_event: "WalInitWrite",
+        blockers: [], locktype: null, granted: null, relation: null, mode: null, waitstart: null,
+      };
+      expect(earlyLockEvidence([slowWal], pid, windows)).toEqual([]);
+      const soft = { ...slowWal, wait_event_type: "Lock", wait_event: "relation", blockers: [pid], granted: false };
+      expect(earlyLockEvidence([soft], pid, windows)).toEqual([soft]);
+      const intermediate = writerPid + 100000;
+      const queued = { ...soft, blockers: [intermediate] };
+      expect(earlyLockEvidence([queued, { ...soft, pid: intermediate }], pid, windows)).toEqual([queued]);
+      expect(earlyLockEvidence([queued], pid, windows)).toEqual([queued]);
+      expect(earlyLockEvidence([queued, { ...soft, pid: intermediate, blockers: [writerPid] }], pid, windows)).toEqual([queued]);
+
+      expect(slowBeforeWindow([{ start: 100, end: 919.8 }], 2000, SAMPLE_SLACK_MS, UNBLOCKED_MS)).toHaveLength(1);
+      // The independent total probe budget also remains red for the CI pattern.
+      expect(819.8).toBeGreaterThan(170 + UNBLOCKED_MS);
+    } finally {
+      await blocker.query("ROLLBACK").catch(() => undefined);
+      blocker.release();
+      writer.release();
+      sampler.release();
+      await db.close();
+    }
+  }, LOCK_CASE_TIMEOUT_MS);
 
   it("holds the revisions, the sizes and the vendors only for their windows, each under budget (CHK11, SAFETY-4, SAFETY-5)", async () => {
     const db = await createPicksDatabase([scaleSeedSql]);
@@ -1374,19 +1500,42 @@ describeDatabase.sequential("picks migration: lock windows on 30,000 sizes (Post
     const otherVendor = await db.pool.connect();
     try {
       const pid = await backendPid(migrationClient);
+      const writerPids = await Promise.all([sizeWriter, convertedVendor, otherVendor].map(backendPid));
+      const windows = new Map([[writerPids[0]!, SIZE_LOCK], [writerPids[1]!, BACKFILL_LOCK], [writerPids[2]!, VENDOR_LOCK]]);
+      const actualEarlyLocks: LockWindowSample[] = [];
+      const actualLocks: LockWindowSample[] = [];
+      const nonLockWaits = new Map<string, number>();
+      let incompleteSamples = 0;
+      const requests = new Map<string, { at: string; waitstart: string | null }>();
+      const grants = new Map<string, string>();
+      let maxSampleGapMs = 0;
+      let priorSample = performance.now();
       let done = false;
       const firstRequested = new Map<string, number>();
       const firstSeen = new Map<string, number>();
       const sampling = (async () => {
         while (!done) {
-          const locks = await sampler.query<{ relation: string; mode: string; granted: boolean }>(`SELECT n.nspname || '.' || c.relname AS relation, l.mode, l.granted
-            FROM pg_locks l JOIN pg_class c ON c.oid = l.relation JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE l.pid = $1 AND l.locktype = 'relation'`, [pid]);
+          const rows = await readLockWindowSample(sampler, [pid, ...writerPids]);
           const at = performance.now();
-          for (const lock of locks.rows) {
+          maxSampleGapMs = Math.max(maxSampleGapMs, at - priorSample);
+          priorSample = at;
+          if (new Set(rows.map(row => row.pid)).size !== 1 + writerPids.length) incompleteSamples += 1;
+          for (const row of rows.filter(row => windows.has(row.pid) && row.wait_event_type !== "Lock")) {
+            const key = `${row.pid}:${row.wait_event_type}:${row.wait_event}`;
+            nonLockWaits.set(key, (nonLockWaits.get(key) ?? 0) + 1);
+          }
+          actualEarlyLocks.push(...earlyLockEvidence(rows, pid, windows, new Set(firstRequested.keys())));
+          actualLocks.push(...rows.filter(row => windows.has(row.pid) && (row.wait_event_type === "Lock" || row.granted === false)));
+          for (const lock of rows.filter(row => row.pid === pid && row.locktype === "relation")) {
             const key = `${lock.relation} ${lock.mode}`;
-            if (!firstRequested.has(key)) firstRequested.set(key, at);
-            if (lock.granted && !firstSeen.has(key)) firstSeen.set(key, at);
+            if (!firstRequested.has(key)) {
+              firstRequested.set(key, at);
+              requests.set(key, { at: lock.at, waitstart: lock.waitstart });
+            }
+            if (lock.granted && !firstSeen.has(key)) {
+              firstSeen.set(key, at);
+              grants.set(key, lock.at);
+            }
           }
           await delay(2);
         }
@@ -1432,8 +1581,7 @@ describeDatabase.sequential("picks migration: lock windows on 30,000 sizes (Post
       // Measure only the portion of a probe spent before `opened`: a probe that starts < UNBLOCKED_MS before the
       // lock window opens (or queues behind an ungranted ShareRowExclusiveLock) and then waits inside the window
       // until commit did not wait early, even when pre-window + in-window duration exceeds UNBLOCKED_MS.
-      const waitedBefore = (probes: Probe[], opened: number) => probes
-        .filter((probe) => Math.min(probe.end, opened - SAMPLE_SLACK_MS) - probe.start > UNBLOCKED_MS);
+      const waitedBefore = (probes: Probe[], opened: number) => slowBeforeWindow(probes, opened, SAMPLE_SLACK_MS, UNBLOCKED_MS);
       const sizesOpenedAt = firstRequested.get("catalog.product_variants ShareRowExclusiveLock") ?? sizesHeldAt;
       const vendorsOpenedAt = firstRequested.get("dropship.dropship_vendors ShareRowExclusiveLock") ?? vendorsHeldAt;
       const measured = {
@@ -1455,18 +1603,32 @@ describeDatabase.sequential("picks migration: lock windows on 30,000 sizes (Post
       };
       process.stdout.write(`[pg-record] picks migration lock windows: ${JSON.stringify(measured)}\n`);
 
+      process.stdout.write(`[pg-record] picks migration actual lock evidence: ${JSON.stringify({
+        migrationPid: pid, writerPids, requests: Object.fromEntries(requests), grants: Object.fromEntries(grants),
+        maxSampleGapMs, incompleteSamples, nonLockWaits: Object.fromEntries(nonLockWaits), early: actualEarlyLocks, blocked: actualLocks.filter((row, index, all) =>
+          index === all.findIndex(other => other.pid === row.pid && other.locktype === row.locktype && other.mode === row.mode && other.blockers.join() === row.blockers.join()))
+      })}\n`);
+      // Coverage is fail-closed. A long sampling gap cannot prove no early wait.
+      expect(incompleteSamples, "missing lock observation backend").toBe(0);
+      expect(maxSampleGapMs, "lock observation sampling gap").toBeLessThanOrEqual(100);
+      expect(actualEarlyLocks, "actual heavyweight lock before writer's allowed window").toEqual([]);
+      for (const writerPid of writerPids) {
+        expect(actualLocks.some(row => row.pid === writerPid && row.blockers.includes(pid) && row.granted === false),
+          `writer ${writerPid} must actually encounter the migration lock during its window`).toBe(true);
+      }
+
       for (const value of [measured.totalFileMs, measured.revisionsHoldMs, measured.longestSizeWriteMs,
         measured.longestConvertedVendorWriteMs, measured.longestOtherVendorWriteMs]) {
         expect(value).toBeLessThan(LOCK_WINDOW_BUDGET_MS);
       }
-      // Each writer waits only inside its window: the sizes from the sizes lock, other vendors from the foreign key
-      // step, a converted vendor's row from its backfill revision (FOR KEY SHARE), each until commit.
-      expect(waitedBefore(sizeProbes, sizesOpenedAt)).toEqual([]);
-      expect(waitedBefore(otherProbes, vendorsOpenedAt)).toEqual([]);
-      expect(waitedBefore(convertedProbes, backfillAt)).toEqual([]);
-      expect(measured.longestSizeWriteMs).toBeLessThanOrEqual(Math.round(committed - sizesOpenedAt) + UNBLOCKED_MS);
-      expect(measured.longestOtherVendorWriteMs).toBeLessThanOrEqual(Math.round(committed - vendorsOpenedAt) + UNBLOCKED_MS);
-      expect(measured.longestConvertedVendorWriteMs).toBeLessThanOrEqual(measured.backfillToCommitMs + UNBLOCKED_MS);
+      // Independent raw wall-time budgets include I/O and scheduler delays; a
+      // latency breach remains red even when lock correctness passed.
+      const wallViolations = [
+        { writer: "size", early: waitedBefore(sizeProbes, sizesOpenedAt), longest: measured.longestSizeWriteMs, limit: Math.round(committed - sizesOpenedAt) + UNBLOCKED_MS },
+        { writer: "other vendor", early: waitedBefore(otherProbes, vendorsOpenedAt), longest: measured.longestOtherVendorWriteMs, limit: Math.round(committed - vendorsOpenedAt) + UNBLOCKED_MS },
+        { writer: "converted vendor", early: waitedBefore(convertedProbes, backfillAt), longest: measured.longestConvertedVendorWriteMs, limit: measured.backfillToCommitMs + UNBLOCKED_MS },
+      ].filter(writer => writer.early.length > 0 || writer.longest > writer.limit);
+      expect(wallViolations, "independent pre-window and total writer wall-time budgets").toEqual([]);
       for (const probes of [sizeProbes, convertedProbes, otherProbes]) expect(probes.length).toBeGreaterThanOrEqual(3);
 
       // And the conversion itself, on every size: the frozen oracle's rule part.
