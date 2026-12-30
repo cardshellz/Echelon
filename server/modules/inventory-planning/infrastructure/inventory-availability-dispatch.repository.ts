@@ -54,6 +54,13 @@ async function exactlyOne(client: PoolClient, sql: string, values: unknown[]): P
  * acquired after the order: dispatch does not read or mutate graph policy.
  * Source preparation, when used, runs again inside each full transaction retry.
  */
+export type ReviewedCanonicalDispatchProof = (client: PoolClient, plan: CanonicalClaimDispatchPlan, locked: boolean) => Promise<unknown>;
+type PreparedReview = { command: CanonicalClaimDispatchCommand; source: Omit<CanonicalClaimDispatchEvidence["source"], "dispatchedQuantity"> | null };
+
+function reviewHash(plan: CanonicalClaimDispatchPlan, proof: unknown): string {
+  return digest({ contract: "reviewed_historical_dispatch_v1", planHash: canonicalClaimDispatchPlanHash(plan), proof });
+}
+
 export class PostgresCanonicalClaimDispatchRepository implements CanonicalClaimDispatchStore {
   constructor(
     private readonly connectionPool: Pick<Pool, "connect">,
@@ -68,6 +75,38 @@ export class PostgresCanonicalClaimDispatchRepository implements CanonicalClaimD
     return this.dispatchPrepared(async () => command);
   }
 
+  /** Database-enforced read-only snapshot: no source lock, bin binding, publication or journal. */
+  async previewPrepared(
+    prepare: (client: PoolClient) => Promise<PreparedReview>,
+    proof: ReviewedCanonicalDispatchProof,
+  ): Promise<{ status: "ready"; plan: CanonicalClaimDispatchPlan; reviewHash: string }
+    | { status: "already_dispatched"; receipt: CanonicalClaimDispatchReceipt }> {
+    const client = await this.connectionPool.connect();
+    let began = false;
+    let releaseError: Error | undefined = new Error("Dispatch preview BEGIN did not complete.");
+    try {
+      await client.query("BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY");
+      began = true; releaseError = undefined;
+      await client.query("SET LOCAL statement_timeout = '5s'");
+      await client.query("SET LOCAL lock_timeout = '500ms'");
+      const { command, source } = await prepare(client);
+      const replay = await loadReplay(client, command, false);
+      if (replay) return { status: "already_dispatched", receipt: replay };
+      if (!source || !this.inventoryWriter.previewPickedResources) {
+        fail("CLAIM_DISPATCH_PREVIEW_UNAVAILABLE", "Complete read-only source and inventory evidence is required.");
+      }
+      const plan = planCanonicalClaimDispatch(command, await loadEvidence(client, command, source, this.inventoryWriter, false));
+      await this.inventoryWriter.previewPickedResources({ client, plan });
+      return { status: "ready", plan, reviewHash: reviewHash(plan, await proof(client, plan, false)) };
+    } finally {
+      if (began) {
+        try { await client.query("ROLLBACK"); }
+        catch (error) { releaseError = error instanceof Error ? error : new Error("Dispatch preview rollback failed."); throw error; }
+        finally { client.release(releaseError); }
+      } else client.release(releaseError);
+    }
+  }
+
   /**
    * Internal composition API, never an HTTP-supplied callback. The source owner
    * must reuse committed request evidence before resolving any new source facts,
@@ -75,6 +114,7 @@ export class PostgresCanonicalClaimDispatchRepository implements CanonicalClaimD
    */
   async dispatchPrepared(
     prepareCommand: (client: PoolClient) => Promise<CanonicalClaimDispatchCommand>,
+    review?: { expectedHash: string; proof: ReviewedCanonicalDispatchProof },
   ): Promise<CanonicalClaimDispatchReceipt> {
     const clockValue = this.clock();
     if (!(clockValue instanceof Date) || Number.isNaN(clockValue.getTime())) {
@@ -103,6 +143,12 @@ export class PostgresCanonicalClaimDispatchRepository implements CanonicalClaimD
         await assertNoOpenPickCorrectionPg(client, command.orderItemId);
         const evidence = await loadEvidence(client, command, source, this.inventoryWriter);
         const plan = planCanonicalClaimDispatch(command, evidence);
+        if (review) {
+          const actual = reviewHash(plan, await review.proof(client, plan, true));
+          if (!/^[a-f0-9]{64}$/.test(review.expectedHash) || actual !== review.expectedHash) {
+            fail("CLAIM_DISPATCH_REVIEW_CHANGED", "Reviewed historical source or exact planned custody changed; preview again.");
+          }
+        }
         const mutation = await this.inventoryWriter.dispatchPickedResources({ client, plan, occurredAt });
         if (mutation.quantity !== command.quantity || mutation.physicalOnHandDelta !== "0"
           || mutation.reservedQuantityDelta !== "0" || mutation.pickedQuantityDelta !== `-${command.quantity}`
@@ -135,10 +181,10 @@ export class PostgresCanonicalClaimDispatchRepository implements CanonicalClaimD
   }
 }
 
-async function loadReplay(client: PoolClient, command: CanonicalClaimDispatchCommand): Promise<CanonicalClaimDispatchReceipt | null> {
+async function loadReplay(client: PoolClient, command: CanonicalClaimDispatchCommand, locked = true): Promise<CanonicalClaimDispatchReceipt | null> {
   const rows = (await client.query<{ command_type: string; request_hash: string; result_hash: string; result_payload: unknown }>(
     `SELECT command_type, request_hash, result_hash, result_payload FROM inventory.availability_claim_commands
-     WHERE idempotency_key = $1 FOR SHARE`, [command.idempotencyKey],
+     WHERE idempotency_key = $1${locked ? " FOR SHARE" : ""}`, [command.idempotencyKey],
   )).rows;
   if (!rows.length) return null;
   const row = rows[0];
@@ -163,17 +209,17 @@ async function requireCanonicalAuthority(client: PoolClient): Promise<void> {
 async function loadEvidence(
   client: PoolClient, command: CanonicalClaimDispatchCommand,
   source: Omit<CanonicalClaimDispatchEvidence["source"], "dispatchedQuantity">,
-  inventoryWriter: CanonicalClaimInventoryDispatchPort,
+  inventoryWriter: CanonicalClaimInventoryDispatchPort, locked = true,
 ): Promise<CanonicalClaimDispatchEvidence> {
   const claim = (await client.query<CanonicalClaimDispatchEvidence["claim"]>(
-    `SELECT id::text, order_id AS "orderId", status FROM inventory.availability_claims WHERE id = $1 FOR UPDATE`, [command.claimId],
+    `SELECT id::text, order_id AS "orderId", status FROM inventory.availability_claims WHERE id = $1${locked ? " FOR UPDATE" : ""}`, [command.claimId],
   )).rows[0];
   if (!claim) fail("CLAIM_DISPATCH_CLAIM_MISSING", "The dispatch claim does not exist.");
   const line = (await client.query<CanonicalClaimDispatchEvidence["line"]>(
     `SELECT id::text, claim_id::text AS "claimId", order_item_id AS "orderItemId", target_variant_id AS "targetVariantId",
        planned_qty::text AS "plannedQty", released_target_qty::text AS "releasedTargetQty",
        consumed_target_qty::text AS "consumedTargetQty", picked_target_qty::text AS "pickedTargetQty"
-     FROM inventory.availability_claim_lines WHERE claim_id = $1 AND order_item_id = $2 FOR UPDATE`, [command.claimId, command.orderItemId],
+     FROM inventory.availability_claim_lines WHERE claim_id = $1 AND order_item_id = $2${locked ? " FOR UPDATE" : ""}`, [command.claimId, command.orderItemId],
   )).rows[0];
   if (!line) fail("CLAIM_DISPATCH_LINE_MISSING", "The dispatch claim does not own this order line.");
   const resourceRows = bounded((await client.query<Omit<Resource, "lots">>(
@@ -182,14 +228,14 @@ async function loadEvidence(
        consumer_operation_key AS "consumerOperationKey", producer_operation_key AS "producerOperationKey",
        claimed_qty::text AS "claimedQty", released_qty::text AS "releasedQty", consumed_qty::text AS "consumedQty", picked_qty::text AS "pickedQty"
      FROM inventory.availability_claim_resources WHERE claim_id = $1 AND claim_line_id = $2 AND consumer_operation_key IS NULL
-     ORDER BY id LIMIT $3 FOR UPDATE`, [command.claimId, line.id, MAX_RESOURCES + 1],
+     ORDER BY id LIMIT $3${locked ? " FOR UPDATE" : ""}`, [command.claimId, line.id, MAX_RESOURCES + 1],
   )).rows, MAX_RESOURCES);
   const ids = resourceRows.map((row) => row.id);
   const lots = bounded((await client.query<Lot>(
     `SELECT id::text, claim_id::text AS "claimId", claim_resource_id::text AS "claimResourceId", inventory_lot_id AS "inventoryLotId",
        claimed_qty::text AS "claimedQty", released_qty::text AS "releasedQty", consumed_qty::text AS "consumedQty", picked_qty::text AS "pickedQty"
      FROM inventory.availability_claim_lot_allocations WHERE claim_id = $1 AND claim_resource_id = ANY($2::bigint[])
-     ORDER BY id LIMIT $3 FOR UPDATE`, [command.claimId, ids, MAX_LOTS_AND_PICKS + 1],
+     ORDER BY id LIMIT $3${locked ? " FOR UPDATE" : ""}`, [command.claimId, ids, MAX_LOTS_AND_PICKS + 1],
   )).rows, MAX_LOTS_AND_PICKS);
   const pickRows = bounded((await client.query<PickRow>(
     `SELECT pick.id::text, pick.claim_id::text AS "claimId", pick.claim_line_id::text AS "claimLineId",
@@ -201,7 +247,7 @@ async function loadEvidence(
          WHERE dispatch.pick_movement_id = pick.id), 0)::text AS "dispatchedQuantity"
      FROM inventory.availability_claim_pick_movements pick
      WHERE pick.claim_id = $1 AND pick.claim_line_id = $2 AND pick.movement_type = 'pick'
-       AND pick.claim_resource_id = ANY($3::bigint[]) ORDER BY pick.id LIMIT $4 FOR UPDATE OF pick`,
+       AND pick.claim_resource_id = ANY($3::bigint[]) ORDER BY pick.id LIMIT $4${locked ? " FOR UPDATE OF pick" : ""}`,
     [command.claimId, line.id, ids, MAX_LOTS_AND_PICKS + 1],
   )).rows, MAX_LOTS_AND_PICKS);
   const costs = await inventoryWriter.loadDispatchCosts({ client, costIds: pickRows.map((row) => row.orderItemCostId) });

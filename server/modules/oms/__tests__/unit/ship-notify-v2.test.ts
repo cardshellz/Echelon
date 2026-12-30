@@ -1952,6 +1952,9 @@ describe("processShipNotify V2 :: canonical channel fulfillment handoff", () => 
     // pick-correction wait alive instead of forcing operator review.
     ["55P03", true],
     ["CLAIM_DISPATCH_SOURCE_PICKED_MISSING", false],
+    ["WMS_DISPATCH_ALLOCATION_CONFLICT", false],
+    ["WMS_DISPATCH_SPLIT_SIBLING_PENDING", true],
+    ["WMS_DISPATCH_CARRIER_PROOF_REQUIRED", false],
   ] as const)("classifies inventory failure %s at the real carrier confirmation boundary as retryable=%s", async (code, retryable) => {
     const rows = happyPathRows();
     // Inventory-aware confirmation additionally loads exact source rows and
@@ -1966,6 +1969,9 @@ describe("processShipNotify V2 :: canonical channel fulfillment handoff", () => 
       INVENTORY_PUBLICATION_TARGET_BUSY: "Publication target is busy",
       "55P03": "could not obtain lock on row in relation \"cutover_admission_fence\"",
       CLAIM_DISPATCH_SOURCE_PICKED_MISSING: "Exact picked custody is missing",
+      WMS_DISPATCH_ALLOCATION_CONFLICT: "Partial or additional allocation requires review",
+      WMS_DISPATCH_SPLIT_SIBLING_PENDING: "Exact child receipt is not committed yet",
+      WMS_DISPATCH_CARRIER_PROOF_REQUIRED: "Package has no current carrier proof",
     };
     const inventoryCore = { recordShipment: vi.fn().mockRejectedValue(Object.assign(
       new Error(messages[code]), { code },

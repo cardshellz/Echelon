@@ -39,6 +39,11 @@ export interface CanonicalClaimInventoryDispatchPort {
     client: CanonicalClaimTransactionClient;
     costIds: readonly number[];
   }): Promise<readonly CanonicalClaimInventoryDispatchCost[]>;
+  /** Read-only preflight of the same owner balance, prior posting and cost predicates. */
+  previewPickedResources?(input: {
+    client: CanonicalClaimTransactionClient;
+    plan: CanonicalClaimDispatchPlan;
+  }): Promise<void>;
   dispatchPickedResources(input: {
     client: CanonicalClaimTransactionClient;
     plan: CanonicalClaimDispatchPlan;

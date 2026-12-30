@@ -14,6 +14,11 @@ export interface CanonicalClaimDispatchSourcePreparationOwner {
     client: CanonicalClaimTransactionClient;
     request: CanonicalClaimDispatchSourceRequest;
   }): Promise<CanonicalClaimDispatchPreparedSource>;
+  /** Same source facts in SERIALIZABLE READ ONLY; never binds a missing source. */
+  previewSourceForPreparation?(input: {
+    client: CanonicalClaimTransactionClient;
+    request: CanonicalClaimDispatchSourceRequest;
+  }): Promise<CanonicalClaimDispatchPreparedSource>;
   bindSourceLocation(input: {
     client: CanonicalClaimTransactionClient;
     request: CanonicalClaimDispatchSourceRequest;

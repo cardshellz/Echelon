@@ -19,7 +19,7 @@ import type {
 import { allocateBuildCostLayers } from "../domain/build.domain";
 import { roundedMillsToCents as buildMillsToRoundedCents, normalizeLotCosts as normalizeBuildLotCosts, lotCostNeedsReview, hasExactLotCostTotals, unitCostMirrorsFromTotals } from "../domain/lot-cost";
 import { recordLotCostFollowUp } from "./lot-cost-follow-up.repository";
-import { dispatchCanonicalPickedResources, loadCanonicalDispatchCosts } from "./canonical-claim-dispatch-inventory";
+import { dispatchCanonicalPickedResources, loadCanonicalDispatchCosts, previewCanonicalPickedResources } from "./canonical-claim-dispatch-inventory";
 import { CanonicalClaimQuantityPosting } from "./canonical-claim-quantity-posting";
 import { InventoryQuantityError } from "../domain/quantity-ledger";
 import { assertReceivingCustodyCountable } from "../application/receiving-custody-count-guard";
@@ -212,6 +212,10 @@ export class PostgresCanonicalClaimInventoryRepository implements CanonicalClaim
 
   loadDispatchCosts(input: Parameters<CanonicalClaimInventoryDispatchPort["loadDispatchCosts"]>[0]) {
     return loadCanonicalDispatchCosts(input);
+  }
+
+  previewPickedResources(input: Parameters<NonNullable<CanonicalClaimInventoryDispatchPort["previewPickedResources"]>>[0]) {
+    return previewCanonicalPickedResources(input);
   }
 
   dispatchPickedResources(input: Parameters<CanonicalClaimInventoryDispatchPort["dispatchPickedResources"]>[0]) {

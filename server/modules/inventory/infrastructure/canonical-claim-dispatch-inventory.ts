@@ -87,16 +87,13 @@ async function readDispatchCosts(
  * There is no on-hand fallback, reservation release, new COGS or transaction.
  * A failed journal insert must roll back this entire caller-owned transaction.
  */
-export async function dispatchCanonicalPickedResources(
-  input: Parameters<CanonicalClaimInventoryDispatchPort["dispatchPickedResources"]>[0],
-): Promise<CanonicalClaimInventoryDispatchResult> {
+async function validatePickedResources(
+  input: Parameters<NonNullable<CanonicalClaimInventoryDispatchPort["previewPickedResources"]>>[0], locked: boolean,
+) {
   const parsed = canonicalClaimDispatchPlanSchema.safeParse(input.plan);
   if (!parsed.success) fail("CLAIM_DISPATCH_INVALID_PLAN", "Canonical dispatch requires a complete validated exact-source plan.");
   const plan = parsed.data;
   const command = plan.command;
-  if (!(input.occurredAt instanceof Date) || Number.isNaN(input.occurredAt.getTime())) {
-    fail("CLAIM_DISPATCH_INVALID_TIMESTAMP", "Dispatch requires a valid caller-supplied timestamp.");
-  }
   if (BigInt(plan.quantity) > POSTGRES_INTEGER_MAX || plan.sourceRemainingQuantity !== "0"
     || plan.sourceDispositionAfter !== "fully_dispatched") {
     fail("CLAIM_DISPATCH_INVALID_SOURCE_QUANTITY", "Dispatch must consume one complete explicit source item within PostgreSQL integer bounds.");
@@ -121,7 +118,7 @@ export async function dispatchCanonicalPickedResources(
     }
   }
   const sourceFenceIds = [...new Set([command.sourceShipmentItemId, command.orderItemId])].sort((left, right) => left - right);
-  for (const id of sourceFenceIds) {
+  if (locked) for (const id of sourceFenceIds) {
     await input.client.query("SELECT pg_advisory_xact_lock($1::integer, $2::integer)", [LEGACY_SHIPMENT_LOCK_NAMESPACE, id]);
   }
   // Legacy rows may lack source identity. Either exact source or the older
@@ -141,7 +138,7 @@ export async function dispatchCanonicalPickedResources(
      JOIN warehouse.warehouse_locations AS location ON location.id = level.warehouse_location_id
      WHERE level.id = ANY($1::integer[])
      ORDER BY level.warehouse_location_id, level.product_variant_id, level.id
-     FOR UPDATE OF level FOR SHARE OF location`, [levelIds]);
+     ${locked ? "FOR UPDATE OF level FOR SHARE OF location" : ""}`, [levelIds]);
   const level = levels.rows[0];
   if (levels.rows.length !== 1 || level.id !== levelIds[0]
     || level.warehouse_location_id !== command.warehouseLocationId || level.product_variant_id !== command.productVariantId
@@ -158,7 +155,7 @@ export async function dispatchCanonicalPickedResources(
   const lots = await input.client.query(
     `SELECT id, warehouse_location_id, product_variant_id, qty_on_hand, qty_reserved, qty_picked, status
      FROM inventory.inventory_lots WHERE id = ANY($1::integer[])
-     ORDER BY warehouse_location_id, product_variant_id, received_at, id FOR UPDATE`, [lotIds]);
+     ORDER BY warehouse_location_id, product_variant_id, received_at, id${locked ? " FOR UPDATE" : ""}`, [lotIds]);
   if (lots.rows.length !== lotIds.length || new Set(lots.rows.map((lot) => lot.id)).size !== lotIds.length) {
     fail("CLAIM_DISPATCH_LOT_IDENTITY_MISMATCH", "One or more exact picked lots no longer exist.");
   }
@@ -177,7 +174,7 @@ export async function dispatchCanonicalPickedResources(
   // Read-only planning does not lock costs. Revalidate under a share lock after
   // levels/lots, preventing a concurrent cost correction from changing evidence
   // between this check and receipt insertion. Never use today's lot cost instead.
-  const costs = await readDispatchCosts(input.client, [...selectedCosts.keys()], true);
+  const costs = await readDispatchCosts(input.client, [...selectedCosts.keys()], locked);
   for (const cost of costs) {
     const selected = selectedCosts.get(cost.id)!;
     if (cost.orderId !== command.orderId || cost.orderItemId !== command.orderItemId
@@ -186,6 +183,23 @@ export async function dispatchCanonicalPickedResources(
       fail("CLAIM_DISPATCH_COST_IDENTITY_MISMATCH", "Dispatch must retain the original order/item/variant/lot pick cost evidence.", { orderItemCostId: cost.id });
     }
   }
+  return { plan, command, level, lots, lotQuantities, quantity, onHand };
+}
+
+export async function previewCanonicalPickedResources(
+  input: Parameters<NonNullable<CanonicalClaimInventoryDispatchPort["previewPickedResources"]>>[0],
+): Promise<void> {
+  // No advisory lock, mutation, posting or publication.
+  await validatePickedResources(input, false);
+}
+
+export async function dispatchCanonicalPickedResources(
+  input: Parameters<CanonicalClaimInventoryDispatchPort["dispatchPickedResources"]>[0],
+): Promise<CanonicalClaimInventoryDispatchResult> {
+  if (!(input.occurredAt instanceof Date) || Number.isNaN(input.occurredAt.getTime())) {
+    fail("CLAIM_DISPATCH_INVALID_TIMESTAMP", "Dispatch requires a valid caller-supplied timestamp.");
+  }
+  const { plan, command, level, lots, lotQuantities, quantity, onHand } = await validatePickedResources(input, true);
   // All exact layers are verified before the first write. No FIFO substitution.
   const quantityPosting = await CanonicalClaimQuantityPosting.forCommand(input.client, {
     key: `canonical:dispatch:${command.idempotencyKey}`, kind: "ship", actor: command.actor,

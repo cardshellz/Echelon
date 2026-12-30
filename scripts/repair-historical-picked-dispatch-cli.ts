@@ -1,0 +1,73 @@
+/**
+ * Historical picked-custody repair. Read-only by default; execute requires one
+ * explicit source, the exact reviewed hash, actor and reason. No provider IO,
+ * WMS status changes, direct inventory counter writes or bulk execution.
+ */
+import type { Pool } from "pg";
+import { canonicalJson } from "../shared/utils/canonical-json";
+import type { CanonicalClaimDispatchBeforeCommit } from "../server/modules/inventory-planning/inventory-availability-dispatch.port.api";
+
+function fail(code: string, message: string): never { throw Object.assign(new Error(message), { code }); }
+
+export interface Flags {
+  help: boolean; mode: "dry-run" | "execute"; sourceItemId: number | null;
+  actor: string | null; reason: string | null; reviewHash: string | null; limit: number;
+}
+export function parseFlags(argv: string[]): Flags {
+  const allowed = new Set(["--help", "--dry-run", "--execute"]);
+  const keys = new Set<string>();
+  for (const flag of argv) {
+    const key = flag.split("=")[0];
+    if (keys.has(key)) fail("INVALID_ARGUMENT", "Duplicate argument");
+    keys.add(key);
+    if (!allowed.has(flag) && !/^--(?:source-item-id|actor|reason|review-hash|limit)=.+$/.test(flag)) fail("INVALID_ARGUMENT", "Unknown or blank argument");
+  }
+  if (keys.has("--execute") && keys.has("--dry-run")) fail("INVALID_ARGUMENT", "Choose a single mode");
+  const text = (key: string) => argv.find((flag) => flag.startsWith(key + "="))?.slice(key.length + 1).trim() || null;
+  function integer(key: string, maximum: number): number | null {
+    const value = text(key);
+    if (value === null) return null;
+    if (!/^[1-9][0-9]*$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) > maximum) fail("INVALID_ARGUMENT", "Invalid bounded integer");
+    return Number(value);
+  }
+  const flags: Flags = { help: keys.has("--help"), mode: keys.has("--execute") ? "execute" : "dry-run",
+    sourceItemId: integer("--source-item-id", 2_147_483_647), limit: integer("--limit", 200) ?? 50,
+    actor: text("--actor"), reason: text("--reason"), reviewHash: text("--review-hash") };
+  if (flags.mode === "execute" && (!flags.sourceItemId || !flags.actor || !flags.reason || !flags.reviewHash || !/^[a-f0-9]{64}$/.test(flags.reviewHash))) {
+    fail("INVALID_ARGUMENT", "Execute requires one source-item-id, actor, reason and the exact previously reviewed hash");
+  }
+  if (flags.mode === "dry-run" && flags.reviewHash) fail("INVALID_ARGUMENT", "Review hash is only used for execution");
+  if (flags.sourceItemId && (!flags.actor || !flags.reason)) fail("INVALID_ARGUMENT", "Source preview requires the same actor and reason as any later execution");
+  if (!flags.sourceItemId && (flags.actor || flags.reason)) fail("INVALID_ARGUMENT", "Actor and reason require a single exact source");
+  return flags;
+}
+
+/** Delay service/DB dependencies until an actual admitted task is requested. */
+export function createHistoricalDispatchTool(pool: Pick<Pool, "connect">, beforeCommit?: CanonicalClaimDispatchBeforeCommit) {
+  return {
+    async run(flags: Flags) {
+      const worker = await import("./repair-historical-picked-dispatch-worker");
+      return worker.createHistoricalDispatchTool(pool, beforeCommit).run(flags);
+    },
+  };
+}
+
+async function main(argv: string[], usageCommand: string) {
+  const flags = parseFlags(argv);
+  if (flags.help) { console.log([
+    `Usage: ${usageCommand} --dry-run [--limit=50]`,
+    `       ${usageCommand} --dry-run --source-item-id=N --actor=IDENTITY --reason=TEXT`,
+    `       ${usageCommand} --execute --source-item-id=N --actor=IDENTITY --reason=TEXT --review-hash=HASH`,
+    "Execute uses the exact reviewed source, actor, reason and hash. No bulk execution or provider replay.",
+  ].join("\n")); return; }
+  const { pool } = await import("../server/db");
+  try { console.log(canonicalJson(await createHistoricalDispatchTool(pool).run(flags))); }
+  finally { await pool.end(); }
+}
+export function runHistoricalPickedDispatchCli(argv: string[], usageCommand: string): Promise<void> {
+  return main(argv, usageCommand).catch((error: unknown) => {
+    // Safe code/message only. Never log credentials, raw payloads or customer records.
+    console.error(error && typeof error === "object" && "code" in error ? String(error.code) : "HISTORICAL_DISPATCH_FAILED");
+    process.exitCode = 1;
+  });
+}
