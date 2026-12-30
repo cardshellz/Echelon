@@ -627,6 +627,13 @@ export function shortClaimMessage(declinedCode: string, sku: string, locationCod
       return `${sku} cannot be re-reserved while another line of this order is partly picked. Finish or unpick that line, then retry.`;
     case "CLAIM_SUPPLY_REFRESH_LINE_REGRESSION":
       return `Re-reserving ${sku} would take stock from another line of this order. Review the order's reservation.`;
+    case "ORDER_TERMINAL_DEMAND_REVIEW_REQUIRED":
+      return "The warehouse order is terminal but some units remain unfulfilled. Review the actual shipment quantity before reallocating inventory.";
+    case "ORDER_MISSING_PICK_CUSTODY_REVIEW_REQUIRED":
+      return "A shipped item on this reservation is missing its original pick record. Review the existing correction and original inventory evidence; current reservations were preserved.";
+    case "CONFIRMED_SHIPMENT_PICK_DEMAND_CHANGED":
+    case "CORRECTION_CHANGED":
+      return "The confirmed shipment correction changed. Refresh its original evidence before reserving inventory.";
     case "CLAIM_SUPPLY_REFRESH_DEMAND_CHANGED":
       return `This order changed since it was reserved. Wait for the order update to finish, then retry ${sku}.`;
     case "REPLACEMENT_ORDER_NOT_CLAIMABLE":
@@ -1925,6 +1932,8 @@ export class PickingUseCases {
       status: ItemStatus;
       pickCorrectionId?: number;
       pickCorrectionRevision?: number;
+      /** Internal scheduler retry; never expands historical inventory ownership. */
+      backgroundCorrectionRetry?: true;
     },
   ): Promise<PickProgressAtomicResult> {
     const alreadyPickedQuantity = Number(input.beforeItem.pickedQuantity ?? 0);
@@ -1962,7 +1971,8 @@ export class PickingUseCases {
     let foundOnShelfResolved: InventoryAutoResolved | undefined;
     // A retained command from the old UI that explicitly declined a break
     // must not do the opposite on retry, or add stock a second time.
-    let skipCanonicalConversion = input.confirmCaseBreak === false;
+    const backgroundCorrection = recordsConfirmedShipment(input) && input.backgroundCorrectionRetry === true;
+    let skipCanonicalConversion = input.confirmCaseBreak === false || backgroundCorrection;
     const pickLocObj = resolved.locations.find((loc) => loc.id === target.locationId);
     const locationIsPickerSafe =
       pickLocObj?.isPickable === 1 &&
@@ -1978,13 +1988,26 @@ export class PickingUseCases {
     const expectedReplenSourceLocationId = input.replenSourceLocationId ?? (currentBinQty < remainingPickQuantity ? designatedSourceLocationId : undefined);
 
     const actor = canonicalPickerActor(input.userId);
+    const confirmedShipmentCorrection = recordsConfirmedShipment(input) ? {
+      correctionId: input.pickCorrectionId!,
+      correctionRevision: input.pickCorrectionRevision!,
+      targetPickedQuantity: input.effectivePickedQuantity,
+    } : undefined;
+    const historicalSourceReview = (cause?: unknown) => new IntegrityError(
+      "The saved shipment confirmation needs an exact original source reservation. Review its historical bin, lot and shipment evidence in Control Tower before re-reserving, converting or reallocating inventory."
+        + (structuredErrorCode(cause) ? ` Inventory owner: ${structuredErrorCode(cause)}.` : ""),
+      { reason: "confirmed_shipment_source_review_required", orderId: input.beforeItem.orderId,
+        orderItemId: input.itemId, originalErrorCode: structuredErrorCode(cause) });
     const loadActiveClaim = async () => {
       let latest = await context.getLatestClaim(input.beforeItem.orderId);
       // A confirmed shipment can outlive its claim (a post-ship edit or refund
       // releases a shipped order's claim). Claim its unrecorded units again.
       if ((!latest || latest.status !== "active") && recordsConfirmedShipment(input)) {
+        if (backgroundCorrection) throw historicalSourceReview();
         const claimed = await claimCanonicalOrderForConfirmedShipment(context, {
           orderId: input.beforeItem.orderId,
+          orderItemId: input.itemId,
+          confirmedShipmentCorrection: confirmedShipmentCorrection!,
           priorClaimId: latest?.claimId ?? null,
           actor,
           reason: `Claim order ${input.beforeItem.orderId} to record shipped item ${input.itemId}`,
@@ -2327,6 +2350,7 @@ export class PickingUseCases {
           actor,
           reason: `Re-reserve short order ${input.beforeItem.orderId} before picking item ${input.itemId}`,
           pickingAssignmentRevision: input.pickingAssignmentRevision,
+          ...(confirmedShipmentCorrection ? { confirmedShipmentOrderItemId: input.itemId, confirmedShipmentCorrection } : {}),
         });
         const unreserved = (code: string) => new IntegrityError(
           shortClaimMessage(code, input.beforeItem.sku, target.locationCode), {
@@ -2348,6 +2372,7 @@ export class PickingUseCases {
             claimId: claim.claimId,
             orderItemId: input.itemId,
             quantity: remainingPickQuantity,
+            confirmedShipmentCorrection: confirmedShipmentCorrection!,
             actor,
             reason: `Record shipped item ${input.itemId} of order ${input.beforeItem.orderId} from stock held by unstarted orders`,
           });
@@ -2363,7 +2388,20 @@ export class PickingUseCases {
     };
 
     let canonicalResult;
-    if (skipCanonicalConversion && !confirmedObservation) {
+    if (backgroundCorrection) {
+      // Only a direct claim at the already recorded original bin can be
+      // retried unattended. The strict owner locks exact source variant,
+      // resource and lots; no conversions or any location reconciliation.
+      try {
+        canonicalResult = await run("strict");
+      } catch (error) {
+        const code = structuredErrorCode(error);
+        if (code?.startsWith("CLAIM_") || code === "POSTED_INVENTORY_REVIEW_REQUIRED" || code === "CORRECTION_CHANGED") {
+          throw historicalSourceReview(error);
+        }
+        throw error;
+      }
+    } else if (skipCanonicalConversion && !confirmedObservation) {
       canonicalResult = await run("reconcile_recorded_stock");
     } else {
       try {
@@ -2379,6 +2417,7 @@ export class PickingUseCases {
               claimId: claim.claimId,
               orderItemId: input.itemId,
               quantity: remainingPickQuantity,
+              confirmedShipmentCorrection: confirmedShipmentCorrection!,
               actor,
               reason: `Record shipped item ${input.itemId} of order ${input.beforeItem.orderId} from stock held by unstarted orders`,
             });
@@ -2487,6 +2526,8 @@ export class PickingUseCases {
       confirmCaseBreak?: boolean;
       pickCorrectionId?: number;
       pickCorrectionRevision?: number;
+      /** Internal scheduler retry; never expands historical inventory ownership. */
+      backgroundCorrectionRetry?: true;
     },
   ): Promise<PickProgressAtomicResult> {
     if (!this.runtimeClaimExecutor) {
@@ -2554,6 +2595,8 @@ export class PickingUseCases {
     /** Server-owned correction authorization; never accepted by the ordinary HTTP pick route. */
     pickCorrectionId?: number;
     pickCorrectionRevision?: number;
+    /** Internal scheduler retry; never expands historical inventory ownership. */
+    backgroundCorrectionRetry?: true;
   }, command?: PickingCommandRecord): Promise<PickItemResult> {
     const {
       status,
@@ -2901,6 +2944,7 @@ export class PickingUseCases {
         confirmCaseBreak,
         pickCorrectionId: params.pickCorrectionId,
         pickCorrectionRevision: params.pickCorrectionRevision,
+        backgroundCorrectionRetry: params.backgroundCorrectionRetry,
       });
 
       if (atomicResult.idempotentReplay) {

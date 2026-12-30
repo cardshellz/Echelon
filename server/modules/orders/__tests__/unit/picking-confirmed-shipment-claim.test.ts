@@ -39,9 +39,9 @@ function harness(options: { latest: Array<{ claimId: string; status: "active" | 
   };
   const service = new PickingUseCases({} as any, { getLevel: vi.fn(async () => ({ variantQty: 1 })) } as any,
     {} as any, storage as any);
-  const pick = (pickMethod: string) => (service as any).applyCanonicalPickProgress(context, { itemId: 900, beforeItem,
+  const pick = (pickMethod: string, backgroundCorrectionRetry = false) => (service as any).applyCanonicalPickProgress(context, { itemId: 900, beforeItem,
     status: "completed", effectivePickedQuantity: 1, warehouseId: 1, warehouseLocationId: 3, userId: "picker", pickMethod,
-    pickCorrectionId: 5, pickCorrectionRevision: 2 });
+    pickCorrectionId: 5, pickCorrectionRevision: 2, backgroundCorrectionRetry });
   return { pick, pickClaimLine };
 }
 
@@ -54,7 +54,7 @@ describe("recording a confirmed shipment whose order has no active claim", () =>
 
     expect(claimOrder).toHaveBeenCalledOnce();
     const command = (claimOrder.mock.calls as unknown as Array<[Record<string, unknown>]>)[0][0];
-    expect(command).toMatchObject({ orderId: 63570, recordConfirmedShipment: true, actor: "picker" });
+    expect(command).toMatchObject({ orderId: 63570, recordConfirmedShipment: true, confirmedShipmentOrderItemId:900, actor: "picker" });
     expect(canonicalAvailabilityClaimCommandSchema.safeParse(command).success).toBe(true);
     expect(pickClaimLine).toHaveBeenCalledWith(expect.objectContaining({ claimId: "41" }));
   });
@@ -64,6 +64,27 @@ describe("recording a confirmed shipment whose order has no active claim", () =>
     const { pick, pickClaimLine } = harness({ latest: [null], claimOrder });
     await expect(pick("missed_pick_confirmation")).rejects.toMatchObject({ context: { reason: "active_canonical_claim_missing" } });
     expect(pickClaimLine).not.toHaveBeenCalled();
+  });
+
+  it("does not create a new historical claim from a background retry", async () => {
+    const claimOrder = vi.fn(async () => ({outcome:"claimed",claimId:"41"}));
+    const {pick,pickClaimLine} = harness({latest:[{claimId:"40",status:"released"}],claimOrder});
+    await expect(pick("missed_pick_confirmation",true)).rejects.toMatchObject({
+      context:{reason:"confirmed_shipment_source_review_required"},
+    });
+    expect(claimOrder).not.toHaveBeenCalled();
+    expect(pickClaimLine).not.toHaveBeenCalled();
+  });
+
+  it("retries exact already-owned stock in strict mode with conversions disabled", async () => {
+    const claimOrder = vi.fn();
+    const {pick,pickClaimLine} = harness({latest:[{claimId:"41",status:"active"}],claimOrder});
+    await expect(pick("missed_pick_confirmation",true)).resolves.toMatchObject({item:{pickedQuantity:1}});
+    expect(pickClaimLine).toHaveBeenCalledOnce();
+    expect(pickClaimLine).toHaveBeenCalledWith(expect.objectContaining({
+      locationStrategy:"strict",skipPackageConversions:true,claimId:"41",
+    }));
+    expect(claimOrder).not.toHaveBeenCalled();
   });
 
   it("never claims for an ordinary pick", async () => {
@@ -99,21 +120,22 @@ describe("shipped-order claim contract", () => {
   ].join("\n");
 
   it("limits a shipped order's demand to units that shipped without a pick record", () => {
-    expect(repository).toMatch(/WHEN \$2::boolean THEN GREATEST\(\s*LEAST\(COALESCE\(item\.quantity, 0\), COALESCE\(item\.fulfilled_quantity, 0\)\)\s*- COALESCE\(item\.picked_quantity, 0\), 0\)/);
-    expect(repository).toMatch(/\[orderId, orderRow\.warehouse_status === "shipped"\]/);
+    expect(repository).toMatch(/WHEN \$2::boolean THEN\s*CASE WHEN item.id = \$3::integer THEN GREATEST\(\s*LEAST\(COALESCE\(item\.quantity, 0\), COALESCE\(item\.fulfilled_quantity, 0\)\)\s*- COALESCE\(item\.picked_quantity, 0\), 0\)/);
+    expect(repository).toMatch(/\[orderId, \["shipped", "completed"\]\.includes\(String\(orderRow\.warehouse_status\)\), confirmedShipmentOrderItemId \?\? null\]/);
   });
 
   it("claims or refreshes a shipped order only to record a confirmed shipment", () => {
     expect(repository).toMatch(/orderClaimable\(preliminaryOrder, command\.recordConfirmedShipment === true\)/);
     expect(repository).toMatch(/orderClaimable\(lockedOrder, command\.recordConfirmedShipment === true\)/);
-    expect(repository).toMatch(/orderClaimable\(preliminaryOrder, command\.refreshSupply === true\)/);
-    expect(repository).toMatch(/orderClaimable\(lockedOrder, command\.refreshSupply === true\)/);
-    expect(repository).toMatch(/return order\.warehouseStatus !== "shipped" \|\| recordingConfirmedShipment;/);
+    expect(repository).toMatch(/loadOrder\(client, command\.orderId, false, command\.confirmedShipmentOrderItemId\)/);
+    expect(repository).toMatch(/loadOrder\(client, command\.orderId, true, command\.confirmedShipmentOrderItemId\)/);
+    expect(repository).toMatch(/return !\["shipped", "completed"\]\.includes\(order\.warehouseStatus\) \|\| recordingConfirmedShipment;/);
   });
 
   it("accepts only an explicit confirmed-shipment flag on claim commands", () => {
     const base = { orderId: 1, idempotencyKey: "k", actor: "a", reason: "r" };
-    expect(canonicalAvailabilityClaimCommandSchema.safeParse({ ...base, recordConfirmedShipment: true }).success).toBe(true);
+    expect(canonicalAvailabilityClaimCommandSchema.safeParse({ ...base, recordConfirmedShipment: true, confirmedShipmentOrderItemId: 2, confirmedShipmentCorrection:{correctionId:1,correctionRevision:2,targetPickedQuantity:1} }).success).toBe(true);
+    expect(canonicalAvailabilityClaimCommandSchema.safeParse({ ...base, recordConfirmedShipment: true }).success).toBe(false);
     expect(canonicalAvailabilityClaimCommandSchema.safeParse({ ...base, recordConfirmedShipment: false }).success).toBe(false);
     expect(canonicalAvailabilityClaimCommandSchema.safeParse(base).success).toBe(true);
   });

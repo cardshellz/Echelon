@@ -522,6 +522,8 @@ export async function persistReconstructedCutoverClaim(
     warehouseId: batch.order.warehouseId,
     warehouseStatus: "cutover_adoption",
     onHold: false,
+    missingPickOrderItemIds: [],
+    terminalUnfulfilledOrderItemIds: [],
     lines: batch.order.lines.map((line) => ({
       orderItemId: line.orderItemId,
       targetVariantId: line.targetVariantId,

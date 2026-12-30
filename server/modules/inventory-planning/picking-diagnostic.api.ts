@@ -1,1 +1,1 @@
-export { readCanonicalPickingMovementEvidence, type CanonicalPickMovementEvidence } from "./infrastructure/picking-diagnostic.repository";
+export { readCanonicalPickingMovementEvidence, correctionReservationEvidenceSql, type CanonicalPickMovementEvidence } from "./infrastructure/picking-diagnostic.repository";

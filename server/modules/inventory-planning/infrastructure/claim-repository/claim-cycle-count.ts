@@ -14,6 +14,7 @@ import {
 } from "../../domain/inventory-availability-planner";
 import { captureActiveClaimSupplySnapshotInsideTransaction } from "../inventory-availability-shadow.repository";
 import {
+  assertNoMissingPickClaimMutation,
   buildPlanRequest,
   discoverActiveGraphProducts,
   loadActiveClaimById,
@@ -593,6 +594,7 @@ export async function executeReconcileCycleCount(
             { claimId: owner.claimId.toString(), orderId: owner.orderId },
           );
         }
+        assertNoMissingPickClaimMutation(lockedOrders.get(owner.orderId)!, claim);
         lockedClaims.push(claim);
       }
       const lockedTargetVariantIds = uniqueSorted([

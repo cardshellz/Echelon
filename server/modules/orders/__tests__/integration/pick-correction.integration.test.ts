@@ -229,7 +229,7 @@ suite("corrective picking durable PostgreSQL workflow", () => {
     // The books now allow it: the retry posts as the picker who confirmed it.
     const { service: repaired, pick } = service(false, () => new Date(later.getTime() + 31 * 60 * 1000));
     expect(await repaired.retryConfirmedPicks(10)).toEqual({ resolved: 1, waiting: 0 });
-    expect(pick).toHaveBeenCalledWith(expect.objectContaining({ actor: "picker", method: "missed_pick_confirmation" }));
+    expect(pick).toHaveBeenCalledWith(expect.objectContaining({ actor: "picker", method: "missed_pick_confirmation", backgroundRetry:true }));
     expect(await read()).toMatchObject({ state: "resolved", pickedQuantity: 3 });
     expect(await movements()).toEqual([{ quantity: 2 }]);
   });

@@ -48,7 +48,7 @@ export async function requireCanonicalAuthority(client: PoolClient): Promise<Run
   };
 }
 
-export async function loadOrder(client: PoolClient, orderId: number, lock: boolean): Promise<LockedOrder> {
+export async function loadOrder(client: PoolClient, orderId: number, lock: boolean, confirmedShipmentOrderItemId?: number): Promise<LockedOrder> {
   const orderRow = rows(await client.query(
     `SELECT id AS order_id, warehouse_id, warehouse_status, on_hold,
             to_jsonb(orders)->>'order_edit_operation_id' AS order_edit_operation_id
@@ -73,17 +73,26 @@ export async function loadOrder(client: PoolClient, orderId: number, lock: boole
             variant.id AS target_variant_id,
             CASE
               WHEN item.status = 'cancelled' THEN 0
-              -- A shipped order cannot ship more: it owes only units the provider
-              -- shipped that were never recorded as picked (a pick correction).
-              -- The shipment may already have closed the line as completed
-              -- (#64254: completed, 20 shipped, 8 recorded), so completed still
-              -- owes those units here.
-              WHEN $2::boolean THEN GREATEST(
-                LEAST(COALESCE(item.quantity, 0), COALESCE(item.fulfilled_quantity, 0))
-                - COALESCE(item.picked_quantity, 0), 0)
+              -- Terminal/completed lines cannot create ordinary sales demand.
+              -- Only the explicit confirmed-shipment owner may record the
+              -- historical gap, even if the WMS header is not yet terminal.
+              WHEN $2::boolean THEN
+                CASE WHEN item.id = $3::integer THEN GREATEST(
+                  LEAST(COALESCE(item.quantity, 0), COALESCE(item.fulfilled_quantity, 0))
+                  - COALESCE(item.picked_quantity, 0), 0)
+                ELSE 0 END
               WHEN item.status = 'completed' THEN 0
-              ELSE GREATEST(COALESCE(item.quantity, 0) - COALESCE(item.picked_quantity, 0), 0)
+              -- Picked and fulfilled are cumulative, overlapping quantities:
+              -- subtract the greater (not their sum) for ordinary demand.
+              ELSE GREATEST(COALESCE(item.quantity, 0) - GREATEST(
+                COALESCE(item.picked_quantity, 0),
+                CASE WHEN item.id = $3::integer THEN 0 ELSE COALESCE(item.fulfilled_quantity, 0) END), 0)
             END AS requested_qty,
+            GREATEST(LEAST(COALESCE(item.quantity, 0), COALESCE(item.fulfilled_quantity, 0))
+              - COALESCE(item.picked_quantity, 0), 0) AS missing_pick_qty,
+            CASE WHEN $2::boolean AND item.status <> 'cancelled'
+              THEN GREATEST(COALESCE(item.quantity, 0) - COALESCE(item.fulfilled_quantity, 0), 0)
+              ELSE 0 END AS terminal_unfulfilled_qty,
             variant.product_id AS root_product_id,
             variant.is_active,
             variant.requires_shipping,
@@ -97,9 +106,11 @@ export async function loadOrder(client: PoolClient, orderId: number, lock: boole
      WHERE item.order_id = $1
      ORDER BY item.id
      ${lock ? "FOR UPDATE OF item" : ""}`,
-    [orderId, orderRow.warehouse_status === "shipped"],
+    [orderId, ["shipped", "completed"].includes(String(orderRow.warehouse_status)), confirmedShipmentOrderItemId ?? null],
   ));
   const lines: OrderLine[] = [];
+  const missingPickOrderItemIds: number[] = [];
+  const terminalUnfulfilledOrderItemIds: number[] = [];
   for (const row of itemRows) {
     // A warehouse shortage is still accepted demand. Refund-after-pick uses the
     // same UI status but explicitly preserves historic quantity, so it cannot be
@@ -112,6 +123,19 @@ export async function loadOrder(client: PoolClient, orderId: number, lock: boole
       );
     }
     const requestedQty = nonnegativeInteger(row.requested_qty, "orderItem.requestedQty");
+    // Keep the conflict independent of ordinary demand. An old claim on a
+    // fulfilled line may own a missing historical deduction; zero sales demand
+    // must never be interpreted as permission to return those units to ATP.
+    if (Number(row.order_item_requires_shipping) === 1
+      && !(row.inventory_tracking === false && row.catalog_product_id != null)
+      && !isUnmappedOrderLine({ sku: row.sku == null ? null : String(row.sku),
+        catalogProductId: row.catalog_product_id == null ? null : Number(row.catalog_product_id),
+        productId: row.stored_product_id == null ? null : Number(row.stored_product_id) })) {
+      if (nonnegativeInteger(row.missing_pick_qty ?? 0, "orderItem.missingPickQty") > 0)
+        missingPickOrderItemIds.push(positiveInteger(row.order_item_id, "orderItem.id"));
+      if (nonnegativeInteger(row.terminal_unfulfilled_qty ?? 0, "orderItem.terminalUnfulfilledQty") > 0)
+        terminalUnfulfilledOrderItemIds.push(positiveInteger(row.order_item_id, "orderItem.id"));
+    }
     if (requestedQty === 0) continue;
     const orderItemId = positiveInteger(row.order_item_id, "orderItem.id");
     const itemRequiresShipping = nonnegativeInteger(
@@ -196,6 +220,8 @@ export async function loadOrder(client: PoolClient, orderId: number, lock: boole
     warehouseStatus: String(orderRow.warehouse_status ?? ""),
     onHold: onHold === 1 || orderRow.order_edit_operation_id != null,
     lines,
+    missingPickOrderItemIds,
+    terminalUnfulfilledOrderItemIds,
   };
 }
 
@@ -206,7 +232,115 @@ export async function loadOrder(client: PoolClient, orderId: number, lock: boole
  */
 export function orderClaimable(order: LockedOrder, recordingConfirmedShipment: boolean): boolean {
   if (order.lines.length === 0 || order.warehouseStatus === "cancelled") return false;
-  return order.warehouseStatus !== "shipped" || recordingConfirmedShipment;
+  return !["shipped", "completed"].includes(order.warehouseStatus) || recordingConfirmedShipment;
+}
+
+/**
+ * Whole-claim supersession is unsafe when a currently owned line has a
+ * historical missing pick. Separate genuine demand may still be picked using
+ * the active claim. Never release/replan the historical line just because
+ * its current commercial demand is zero.
+ */
+export function assertNoMissingPickClaimMutation(order: LockedOrder, claim: PersistedClaim, permittedCorrectionItemId?: number): void {
+  const affected = order.missingPickOrderItemIds.filter(orderItemId => orderItemId !== permittedCorrectionItemId &&
+    claim.plan.lines.some(line => line.lineKey === `order-item:${orderItemId}`));
+  if (affected.length > 0) throw new InventoryAvailabilityClaimRepositoryError(
+    "ORDER_MISSING_PICK_CUSTODY_REVIEW_REQUIRED",
+    "A fulfilled item on this claim has no matching pick progress. Resolve its existing missing-pick correction or review exact shipment and inventory evidence before changing the claim. Existing reservations were preserved.",
+    { orderId: order.orderId, claimId: claim.id.toString(), orderItemIds: affected },
+  );
+  const terminalConflict = order.terminalUnfulfilledOrderItemIds.filter(orderItemId =>
+    claim.plan.lines.some(line => line.lineKey === `order-item:${orderItemId}`));
+  if (terminalConflict.length > 0) throw new InventoryAvailabilityClaimRepositoryError(
+    "ORDER_TERMINAL_DEMAND_REVIEW_REQUIRED",
+    "A terminal warehouse order still has unfulfilled lines. Verify commercial and physical shipment authority before releasing or reallocating the existing claim.",
+    { orderId: order.orderId, claimId: claim.id.toString(), orderItemIds: terminalConflict },
+  );
+}
+
+/** A stale correction admission may not generate or refresh historical demand. */
+export function assertConfirmedShipmentClaimTarget(order: LockedOrder, confirmedShipmentOrderItemId?: number): void {
+  if (confirmedShipmentOrderItemId !== undefined && (!order.missingPickOrderItemIds.includes(confirmedShipmentOrderItemId)
+    || order.lines.filter(line => line.orderItemId === confirmedShipmentOrderItemId).length !== 1)) {
+    throw new InventoryAvailabilityClaimRepositoryError(
+      "CONFIRMED_SHIPMENT_PICK_DEMAND_CHANGED",
+      "The selected historical pick gap no longer exists. Refresh the original correction before reserving inventory.",
+      { orderId: order.orderId, orderItemId: confirmedShipmentOrderItemId },
+    );
+  }
+}
+
+/**
+ * A correction may target stock shipped before canonical custody existed.
+ * Legacy shipment debits cannot be spent again by creating a claim or
+ * recording a pick. Existing canonical receipts are separately accounted for
+ * by claim consumption; a marker with nonzero debit is never accepted.
+ * Caller holds the exact WMS order/item lock.
+ */
+export async function assertNoUnreconciledShipmentDebit(
+  client: PoolClient, orderId: number, orderItemId: number, targetVariantId: number,
+): Promise<void> {
+  const posted = rows(await client.query(`
+    SELECT t.id,t.order_id,t.order_item_id,t.product_variant_id,t.transaction_type,t.variant_qty_delta,t.variant_qty_before,t.variant_qty_after,
+      t.reserved_qty_delta,t.source_state,t.target_state,t.reference_type,t.voided_at IS NOT NULL AS voided,
+      t.from_location_id,t.shipment_id,t.shipment_item_id,
+      item.picked_quantity,shipment.status AS shipment_status
+    FROM inventory.inventory_transactions t
+    CROSS JOIN (SELECT picked_quantity FROM wms.order_items WHERE id=$1 AND order_id=$2) item
+    LEFT JOIN wms.outbound_shipments shipment ON shipment.id=t.shipment_id
+    WHERE (t.order_item_id=$1 OR (t.order_id=$2 AND t.order_item_id IS NULL))
+      AND t.transaction_type IN ('ship','return')
+    ORDER BY t.id`, [orderItemId,orderId]));
+  let legacyQty = 0;
+  let postedShipmentQty = 0;
+  const review = (detail: Record<string, unknown>) => {
+    throw new InventoryAvailabilityClaimRepositoryError(
+      "POSTED_INVENTORY_REVIEW_REQUIRED",
+      "Shipment inventory already has historical ledger evidence not attributable to recorded picks. Review its exact original debit and lot; no additional inventory was reserved or picked.",
+      { orderId, orderItemId, ...detail },
+    );
+  };
+  for (const row of posted) {
+    if (Number(row.order_id) !== orderId || Number(row.order_item_id) !== orderItemId
+      || Number(row.product_variant_id) !== targetVariantId || row.voided || row.transaction_type !== "ship"
+      || (row.shipment_id != null && row.shipment_status !== "shipped"))
+      review({transactionId:row.id});
+    const delta = Number(row.variant_qty_delta);
+    if (row.reference_type === "availability_claim_dispatch") {
+      if (row.variant_qty_delta == null || row.reserved_qty_delta == null || delta !== 0 || Number(row.reserved_qty_delta) !== 0
+        || row.source_state !== "picked" || row.target_state !== "shipped") review({transactionId:row.id});
+      const receipt = rows(await client.query(`SELECT id,quantity,order_id,order_item_id,product_variant_id,
+          warehouse_location_id,outbound_shipment_id,source_shipment_item_id
+        FROM inventory.availability_claim_dispatch_receipts WHERE inventory_transaction_id=$1`,[row.id]));
+      const r = receipt[0];
+      const quantity = Number(r?.quantity);
+      if (receipt.length !== 1 || !Number.isSafeInteger(quantity) || quantity <= 0
+        || Number(r.order_id) !== orderId || Number(r.order_item_id) !== orderItemId
+        || Number(r.product_variant_id) !== targetVariantId
+        || Number(r.warehouse_location_id) !== Number(row.from_location_id)
+        || Number(r.outbound_shipment_id) !== Number(row.shipment_id)
+        || Number(r.source_shipment_item_id) !== Number(row.shipment_item_id)) review({transactionId:row.id});
+      postedShipmentQty += quantity;
+      if (!Number.isSafeInteger(postedShipmentQty) || !Number.isSafeInteger(Number(row.picked_quantity)) || postedShipmentQty > Number(row.picked_quantity))
+        review({transactionId:row.id,postedShipmentQty});
+      continue;
+    }
+    const before = Number(row.variant_qty_before);
+    const after = Number(row.variant_qty_after);
+    const onHandUsed = before - after;
+    if (row.reference_type === "operational_shipment" || row.variant_qty_delta == null
+      || row.variant_qty_before == null || row.variant_qty_after == null
+      || !Number.isSafeInteger(delta) || delta >= 0 || !Number.isSafeInteger(before) || before < 0
+      || !Number.isSafeInteger(after) || after < 0 || row.target_state !== "shipped"
+      || onHandUsed < 0 || onHandUsed > -delta
+      || !((row.source_state === "picked" && onHandUsed === 0) || (row.source_state === "on_hand" && onHandUsed > 0))) {
+      review({transactionId:row.id});
+    }
+    legacyQty += -delta;
+    postedShipmentQty += -delta;
+    if (!Number.isSafeInteger(postedShipmentQty) || !Number.isSafeInteger(Number(row.picked_quantity))
+      || postedShipmentQty > Number(row.picked_quantity)) review({transactionId:row.id,legacyShippedQty:legacyQty,postedShipmentQty});
+  }
 }
 
 export async function discoverActiveGraphProducts(
