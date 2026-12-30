@@ -28,6 +28,21 @@ error in its evidence.
 
 ## Discovery and reviewed single-source repair
 
+The release build packages the dedicated one-off executable
+`dist/repair-historical-picked-dispatch.cjs`. It does not start the web app,
+register a worker or need TypeScript runner dependencies in the deployed slug.
+On an authorized Heroku release use the inherited runtime environment (do not
+retrieve, copy or print the database URL):
+
+```sh
+heroku run --no-tty --app <echelon-app> -- node dist/repair-historical-picked-dispatch.cjs --help
+heroku run --no-tty --app <echelon-app> -- node dist/repair-historical-picked-dispatch.cjs --dry-run --limit=50
+heroku run --no-tty --app <echelon-app> -- node dist/repair-historical-picked-dispatch.cjs --dry-run --source-item-id=123 --actor=operator --reason="Reviewed historical custody"
+```
+
+Help and malformed flags are handled before loading the database. The following
+source-checkout commands are for development or disposable fixtures.
+
 Default discovery is a bounded read-only snapshot:
 
 ```sh
@@ -75,8 +90,16 @@ all eligibility checks and the hash are recomputed in the actual serializable
 owner transaction, and the existing inventory quantity and receipt writers
 are reused. A changed hash rolls back any inferred source bin as well. An
 exact prior owner receipt replays safely if the scheduler won first. The
-existing publication hook commits durable desired-state evidence only; it
-does not call any channel or carrier.
+existing publication hook commits durable desired-state evidence in the same
+transaction; it does not call any channel or carrier synchronously. If the
+current product calculation differs from a previously saved desired quantity,
+the ordinary replan may enqueue a revised desired state or selection work even
+though history settlement has zero on-hand/reserved delta. That durable work
+can later trigger a provider publication through the existing scheduler.
+An execution decision must include approval of this ordinary downstream
+effect; never bypass the hook to settle stock or replay/mark the original
+carrier command succeeded. The original review-required carrier status is
+separate from this immutable picked-custody settlement receipt.
 
 ## Exact retained-root split partition
 

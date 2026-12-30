@@ -1,5 +1,7 @@
 import { createHistoricalDispatchTool, parseFlags } from "../../../../../scripts/repair-historical-picked-dispatch";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { buildHistoricalPickedDispatchBundle } from "../../../../../script/server-build-artifacts";
 import { resolve } from "node:path";
 import type { Pool } from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -409,6 +411,54 @@ describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owne
     await expect(preview()).rejects.toMatchObject({code:"HISTORICAL_DISPATCH_PARTIAL_PICKED_SCOPE"});
     expect(await snapshot()).toEqual(before);
   });
+  it("the actual bundled release CLI handles offline flags and read-only history without starting background work", async () => {
+    // The same production esbuild helper/externals are used, but a fresh
+    // workspace-local output keeps this test independent of existing builds.
+    const directory = mkdtempSync(resolve(process.cwd(), ".test-picked-dispatch-"));
+    const artifact = resolve(directory, "repair-historical-picked-dispatch.cjs");
+    const env = { ...process.env };
+    for (const key of ["DATABASE_URL", "EXTERNAL_DATABASE_URL", "ECHELON_TEST_DATABASE_URL", "VITEST", "VITEST_WORKER_ID"]) delete env[key];
+    function run(args: string[], withDatabase = false) {
+      return spawnSync(process.execPath, [artifact, ...args], {
+        env: { ...env, ...(withDatabase ? { DATABASE_URL: database.connectionString, DATABASE_SSL: "false", PG_POOL_MAX: "2" } : {}) },
+        encoding: "utf8", timeout: 20_000, windowsHide: true,
+      });
+    }
+    try {
+      await buildHistoricalPickedDispatchBundle({ outfile: artifact, define: {
+        "process.env.NODE_ENV": '"production"',
+        __ECHELON_PACKAGED_SOURCE_COMMIT__: '"synthetic-bundle-test"',
+      }, logLevel: "silent" });
+      const help = run(["--help"]);
+      expect(help.error).toBeUndefined(); expect(help.status).toBe(0);
+      expect(help.stdout).toContain("node dist/repair-historical-picked-dispatch.cjs");
+      expect(help.stderr).toBe("");
+      for (const args of [["--execute"], ["--dry-run", "--source-item-id=0"], ["--execute", "--dry-run"]]) {
+        const invalid = run(args);
+        expect(invalid.error).toBeUndefined(); expect(invalid.status).toBe(1);
+        expect(invalid.stdout).toBe(""); expect(invalid.stderr.trim()).toBe("INVALID_ARGUMENT");
+      }
+      await partitionFixture();
+      const before = await snapshot();
+      const discovery = run([], true); // Default mode is dry-run.
+      expect(discovery.error).toBeUndefined(); expect(discovery.status).toBe(0);
+      expect(JSON.parse(discovery.stdout)).toMatchObject({ status: "discovery_only", total_picked_units: "1" });
+      expect(await snapshot()).toEqual(before);
+      const preview = run(["--dry-run", "--source-item-id=101", "--actor=fixture", "--reason=review"], true);
+      expect(preview.error).toBeUndefined(); expect(preview.status).toBe(0);
+      expect(JSON.parse(preview.stdout)).toMatchObject({ status: "ready", plan: {quantity:"1", command:{physicalShipmentItemId:"703"}},
+        publicationEffect: {mode: "canonical_replan_on_apply", physicalOnHandDelta:"0",reservedQuantityDelta:"0",
+          synchronousProviderCall:false,mayEnqueueProviderWork:true} });
+      expect(await snapshot()).toEqual(before);
+      await pool.query("UPDATE wms.orders SET on_hold=1");
+      const blockedBefore = await snapshot();
+      const blocked = run(["--dry-run", "--source-item-id=101", "--actor=fixture", "--reason=review"], true);
+      expect(blocked.error).toBeUndefined(); expect(blocked.status).toBe(1);
+      expect(blocked.stdout).toBe(""); expect(blocked.stderr.trim()).toBe("WMS_DISPATCH_HELD");
+      expect(await snapshot()).toEqual(blockedBefore);
+      expect((await pool.query("SELECT on_hold FROM wms.orders WHERE id=70")).rows).toEqual([{on_hold:1}]);
+    } finally { rmSync(directory, { recursive:true, force:true }); }
+  }, 60_000);
   it("normal last-root carrier execution uses the exact partition and existing siblings before the root command succeeds", async () => {
     await partitionFixture();
     await pool.query("UPDATE wms.orders SET warehouse_status='ready_to_ship'; UPDATE wms.carrier_dispatch_commands SET status='processing',last_error_code=NULL,lease_owner='worker',lease_expires_at=NOW()+interval '1 hour' WHERE id=1200");

@@ -7,7 +7,7 @@ import { PostgresCanonicalClaimDispatchSourceCommandResolver } from "../server/m
 import { publishCanonicalDispatchInsideTransaction } from "../server/modules/inventory-planning/infrastructure/inventory-availability-dispatch-publication";
 import type { CanonicalClaimDispatchBeforeCommit } from "../server/modules/inventory-planning/inventory-availability-dispatch.port.api";
 import { canonicalClaimDispatchSourceRequestSchema, assertCommittedPartitionSiblingDispatchPg } from "../server/modules/inventory-planning/inventory-availability-dispatch-source-command.api";
-import type { Flags } from "./repair-historical-picked-dispatch";
+import type { Flags } from "./repair-historical-picked-dispatch-cli";
 
 function fail(code: string, message: string): never { throw Object.assign(new Error(message), { code }); }
 function requireFact(condition: boolean, code: string, message: string): asserts condition {
@@ -175,8 +175,16 @@ export function createHistoricalDispatchTool(pool: Pick<Pool, "connect">,
         if (flags.mode === "execute") fail("INVALID_ARGUMENT", "Bulk execute is forbidden");
         return readDiscovery(pool, flags.limit);
       }
-      if (flags.mode === "dry-run") return repository.previewPrepared(async (client) =>
-        resolver.preview(client, await readSourceRequest(client, flags)), proof);
+      if (flags.mode === "dry-run") {
+        const preview = await repository.previewPrepared(async (client) =>
+          resolver.preview(client, await readSourceRequest(client, flags)), proof);
+        return { ...preview, publicationEffect: {
+          mode: "canonical_replan_on_apply",
+          physicalOnHandDelta: "0", reservedQuantityDelta: "0",
+          synchronousProviderCall: false, mayEnqueueProviderWork: true,
+          note: "A reviewed apply uses the ordinary transactional publication hook. A stale or blocked desired state can enqueue publication or selection work for the existing provider scheduler.",
+        } };
+      }
       if (!flags.reviewHash || !/^[a-f0-9]{64}$/.test(flags.reviewHash)) fail("INVALID_ARGUMENT", "A reviewed hash is required");
       return repository.dispatchPrepared(async (client) => resolver.resolve(client, await readSourceRequest(client, flags)),
         { expectedHash: flags.reviewHash, proof });
