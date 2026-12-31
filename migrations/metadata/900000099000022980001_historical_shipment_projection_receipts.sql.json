@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "migration": "900000099000022980001_historical_shipment_projection_receipts.sql",
+  "generation": 99,
+  "pr": 2298,
+  "ordinal": 1,
+  "after": [
+    "900000098000022870001_channel_writeback_scan_checkpoint.sql"
+  ]
+}

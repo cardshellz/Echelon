@@ -9,6 +9,7 @@ import { installWalmartPublicationInventoryFixture, activateWalmartPublicationIn
 import { installPublicationSelectionWorkFixture } from "../fixtures/publication-selection-work.fixture";
 import { createAuthorityAwareInventoryPublicationService } from "../../infrastructure/inventory-availability-runtime-publication.repository";
 import { prepareHistoricalCustodyPublicationFence } from "../../infrastructure/inventory-availability-dispatch-publication";
+import { prepareHistoricalShipmentProjectionPublicationFence } from "../../historical-shipment-projection-publication.api";
 import { sealDropshipMapping } from "../fixtures/dropship-ebay-stock.fixture";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CanonicalClaimDispatchBeforeCommit } from "../../application/inventory-availability-dispatch.port";
@@ -16,6 +17,7 @@ import { PostgresCanonicalClaimDispatchRepository } from "../../infrastructure/i
 import { PostgresCanonicalClaimDispatchSourceCommandResolver } from "../../infrastructure/inventory-availability-dispatch-source-command.repository";
 import { PostgresCanonicalClaimInventoryRepository } from "../../../inventory/infrastructure/canonical-claim-inventory.repository";
 import { WmsCanonicalClaimDispatchSourceOwner } from "../../../wms/infrastructure/canonical-claim-dispatch-source";
+import { ReviewedHistoricalShipmentProjectionRepository } from "../../../wms/infrastructure/reviewed-historical-shipment-projection.repository";
 import { createInventoryCutoverTestDatabase, type InventoryCutoverTestDatabase } from "../../../inventory/__tests__/fixtures/inventory-cutover-database";
 import { DISPATCH_TIME, dispatchPlan } from "../../../inventory/__tests__/fixtures/canonical-claim-dispatch";
 import { dispatchRuntimeFixtureSql, dispatchRuntimeSeedSql } from "../fixtures/inventory-availability-dispatch-runtime-fixture";
@@ -217,7 +219,24 @@ const historicalFixtureSql = `${dispatchRuntimeFixtureSql}
   ALTER TABLE inventory.inventory_transactions ADD COLUMN voided_at timestamptz;
   CREATE TABLE inventory.operational_shipment_dispatch_receipts(id bigint PRIMARY KEY,source_shipment_item_id integer,physical_shipment_item_id bigint);
   ${historicalOmsBaseSql}
-  ${historicalEvidenceSql}`;
+  ${historicalEvidenceSql}
+  ALTER TABLE wms.outbound_shipments ADD COLUMN address_changed_after_label boolean NOT NULL DEFAULT false,
+    ADD COLUMN returned_at timestamp,ADD COLUMN lost_at timestamptz,ADD COLUMN tracking_url text,ADD COLUMN carrier text,
+    ADD COLUMN service_code text,ADD COLUMN shipped_at timestamp,ADD COLUMN shopify_fulfillment_id text,
+    ADD COLUMN carrier_cost_cents bigint,ADD COLUMN carrier_cost_source text,ADD COLUMN carrier_cost_recorded_at timestamp,
+    ADD COLUMN dunnage_cost_cents bigint,ADD COLUMN updated_at timestamp;
+  ALTER TABLE wms.physical_shipments ADD COLUMN carrier text,ADD COLUMN service_code text,ADD COLUMN ship_date timestamptz,
+    ADD COLUMN shipment_request_id bigint,ADD COLUMN shipping_engine_order_id bigint;
+  ALTER TABLE wms.shipping_provider_labels ADD COLUMN provider_order_id text,ADD COLUMN carrier text,ADD COLUMN service_code text;
+  ALTER TABLE wms.shipping_provider_label_links ADD COLUMN id bigint GENERATED ALWAYS AS IDENTITY,
+    ADD COLUMN shipment_request_id bigint,ADD COLUMN shipping_engine_order_id bigint,ADD COLUMN physical_shipment_id bigint;
+  ALTER TABLE oms.channel_fulfillment_pushes ADD COLUMN physical_shipment_id bigint;
+  CREATE TABLE wms.shipment_requests (id bigint PRIMARY KEY,wms_order_id integer,request_status text,legacy_wms_shipment_id integer);
+  CREATE TABLE wms.shipment_request_items (id bigint PRIMARY KEY,shipment_request_id bigint);
+  CREATE TABLE wms.shipping_engine_orders (id bigint PRIMARY KEY,shipment_request_id bigint,provider text,provider_order_id text);
+  CREATE TABLE oms.shipstation_label_recovery_work (provider_label_id bigint PRIMARY KEY,state text);
+  CREATE TABLE wms.ebay_label_replacement_work (shipping_provider_label_id bigint PRIMARY KEY,state text);
+  ${readFileSync("migrations/900000099000022980001_historical_shipment_projection_receipts.sql","utf8")}`;
 describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owner", () => {
   let database: InventoryCutoverTestDatabase;
   let pool: Pool;
@@ -241,7 +260,8 @@ describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owne
       wms.package_allocation_groups,wms.package_allocation_plans,wms.package_allocation_package_bindings,wms.package_allocation_entries,
       wms.shipping_provider_labels,wms.shipping_provider_label_links,wms.carrier_dispatch_commands,wms.carrier_tracking_events,wms.carrier_tracking_event_matches,
       oms.oms_orders,oms.oms_order_lines,oms.shopify_label_void_work,oms.channel_fulfillment_pushes,
-      oms.channel_fulfillment_push_items,oms.package_allocation_commercial_fulfillment_activations;
+      oms.channel_fulfillment_push_items,oms.package_allocation_commercial_fulfillment_activations,
+      wms.historical_shipment_projection_receipts,wms.shipment_request_items,wms.shipment_requests,wms.shipping_engine_orders,oms.shipstation_label_recovery_work,wms.ebay_label_replacement_work;
       ${dispatchRuntimeSeedSql}
       UPDATE wms.orders SET warehouse_status='shipped',oms_fulfillment_order_id='900',source='oms';
       UPDATE wms.order_items SET oms_order_line_id=800,quantity=5,picked_quantity=5,fulfilled_quantity=5;
@@ -458,6 +478,17 @@ await real.query(migration);
         INSERT INTO channels.channel_feeds(channel_id,product_variant_id,channel_sku,channel_inventory_item_id) VALUES(36,105,'FUTURE','FUTURE');
       `);
       await sealDropshipMapping(real, 2, 105, "FUTURE");
+      // Exercise the real projection publication fence, not just a mock callback.
+      // A terminal commercial line and unchanged picked/physical custody make
+      // the historical WMS status projection neutral to canonical publication.
+      const projectionTx=await real.connect();
+      try{
+        await projectionTx.query("BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+        await projectionTx.query("UPDATE wms.outbound_shipments SET status='queued' WHERE id=90");
+        const check=await prepareHistoricalShipmentProjectionPublicationFence(projectionTx,[105,105]);
+        await projectionTx.query("UPDATE wms.outbound_shipments SET status='shipped' WHERE id=90");
+        await check();
+      }finally{await projectionTx.query("ROLLBACK");projectionTx.release();}
       await partitionFixture(true,real);
       await flagHistoricalSource("shipstation_duplicate_order_key_repaired",90,real);
       const reviewedTool = createHistoricalDispatchTool(real);
@@ -730,6 +761,143 @@ await real.query(migration);
       next_attempt_at=NULL,succeeded_at=NULL,attempt_count=0,consecutive_failure_count=0 WHERE id=1200`,
       [JSON.stringify({reviewPolicy:"historical_custody_evidence_v1",eventHash,operator:"warehouse-audit",reason:"historical custody review"})]);
   }
+  const projectionInput={shipmentId:90,labelId:1000,actor:"warehouse-audit",reason:"reviewed whole package"};
+  async function queuedProjectionFixture(allocated=false){
+    if(allocated) await allocation();
+    await parkReviewedCarrierEvidence();
+    await pool.query(`UPDATE wms.outbound_shipments SET status='queued',shipping_engine='shipstation',shipstation_order_id=998,
+      engine_order_ref='998',carrier_cost_cents=502,dunnage_cost_cents=99,carrier_cost_source='provider',carrier_cost_recorded_at=NOW(),
+      tracking_url='https://example.invalid/track' WHERE id=90;
+      UPDATE wms.outbound_shipments SET status='cancelled' WHERE id=91;
+      UPDATE wms.physical_shipments SET carrier='ups',service_code='ground',ship_date='2026-12-01T09:00:00Z';
+      UPDATE wms.shipping_provider_labels SET provider_order_id='998',carrier='ups',service_code='ground';
+      INSERT INTO wms.shipping_provider_label_links(shipping_provider_label_id,legacy_wms_shipment_id,source)
+        VALUES(1000,90,'legacy_provider_physical_identity');
+      UPDATE oms.channel_fulfillment_pushes SET physical_shipment_id=700;`);
+  }
+  async function projectionSnapshot(){
+    return {custody:await snapshot(),header:(await pool.query("SELECT * FROM wms.outbound_shipments ORDER BY id")).rows,
+      physical:(await pool.query("SELECT * FROM wms.physical_shipments ORDER BY id")).rows,
+      commands:(await pool.query("SELECT * FROM wms.carrier_dispatch_commands ORDER BY id")).rows,
+      pushes:(await pool.query("SELECT * FROM oms.channel_fulfillment_pushes ORDER BY id")).rows,
+      receipts:(await pool.query("SELECT * FROM wms.historical_shipment_projection_receipts")).rows};
+  }
+  it.each([false,true])("projects only the complete historical header, allocation=%s",async(allocated)=>{
+    await queuedProjectionFixture(allocated);
+    const fenceCheck=vi.fn(async()=>undefined);const fence=vi.fn(async()=>fenceCheck);
+    const repo=new ReviewedHistoricalShipmentProjectionRepository(pool,fence);
+    const before=await projectionSnapshot();
+    const ready=await repo.run(projectionInput);
+    expect(ready.status).toBe("ready"); expect(await projectionSnapshot()).toEqual(before);expect(fence).not.toHaveBeenCalled();
+    await expect(preview()).rejects.toMatchObject({code:"WMS_DISPATCH_NOT_AUTHORIZED"});
+    const result=await repo.run(projectionInput,ready.reviewHash);
+    expect(result.status).toBe("projected");expect(fence).toHaveBeenCalledOnce();expect(fenceCheck).toHaveBeenCalledOnce();
+    const after=await projectionSnapshot();
+    expect(after.header[0]).toMatchObject({status:"shipped",carrier:"ups",service_code:"ground",tracking_number:"TRACK1",
+      shipped_at:new Date("2026-12-01T09:00:00Z"),carrier_cost_cents:"502",dunnage_cost_cents:"99",tracking_url:"https://example.invalid/track",external_fulfillment_id:null});
+    expect(after.receipts).toHaveLength(1);
+    expect(after.custody).toEqual(before.custody);expect(after.physical).toEqual(before.physical);
+    expect(after.commands).toEqual(before.commands);expect(after.pushes).toEqual(before.pushes);
+    expect((await repo.run(projectionInput,ready.reviewHash)).status).toBe("already_projected");expect(await projectionSnapshot()).toEqual(after);
+    const source=await preview();expect(source.plan.quantity).toBe("5"); // custody remains a separate owner action
+    await expect(repo.run({...projectionInput,reason:"different"},ready.reviewHash)).rejects.toMatchObject({code:"HISTORICAL_PROJECTION_RECEIPT_CONFLICT"});
+  });
+  it.each([
+    ["current order","UPDATE wms.orders SET warehouse_status='ready_to_ship'","HISTORICAL_PROJECTION_ORDER_NOT_TERMINAL"],
+    ["held header","UPDATE wms.outbound_shipments SET held=true","HISTORICAL_PROJECTION_HEADER_UNPROVEN"],
+    ["review flag","UPDATE wms.outbound_shipments SET requires_review=true","HISTORICAL_PROJECTION_HEADER_UNPROVEN"],
+    ["partial source","UPDATE wms.outbound_shipment_items SET commercial_requested_qty=3","HISTORICAL_PROJECTION_SOURCE_UNPROVEN"],
+    ["conflicting provider order","UPDATE wms.shipping_provider_labels SET provider_order_id='999'","HISTORICAL_PROJECTION_LABEL_UNPROVEN"],
+    ["competing source header","UPDATE wms.outbound_shipments SET status='shipped' WHERE id=91","HISTORICAL_PROJECTION_SOURCE_UNPROVEN"],
+    ["competing header link","INSERT INTO wms.shipping_provider_label_links(shipping_provider_label_id,legacy_wms_shipment_id,source) VALUES(1000,91,'legacy_provider_physical_identity')","HISTORICAL_PROJECTION_LABEL_UNPROVEN"],
+    ["foreign package link","INSERT INTO wms.shipping_provider_label_links(shipping_provider_label_id,physical_shipment_id,source) VALUES(1000,999,'physical')","HISTORICAL_PROJECTION_LABEL_UNPROVEN"],
+    ["open request","INSERT INTO wms.shipment_requests VALUES(300,70,'planned')","HISTORICAL_PROJECTION_ORDER_NOT_TERMINAL"],
+    ["already tracking conflict","UPDATE wms.outbound_shipments SET tracking_number='OTHER'","HISTORICAL_PROJECTION_PACKAGE_UNPROVEN"],
+    ["package partial","UPDATE wms.physical_shipment_items SET quantity_shipped=3","HISTORICAL_PROJECTION_SOURCE_UNPROVEN"],
+    ["replacement recovery","INSERT INTO wms.ebay_label_replacement_work VALUES(1000,'waiting')","HISTORICAL_PROJECTION_PROVIDER_WORK_OPEN"],
+    ["pending writeback","INSERT INTO oms.channel_fulfillment_pushes(id,oms_order_id,physical_shipment_id,push_status) VALUES(1500,900,700,'pending')","HISTORICAL_PROJECTION_PROVIDER_WORK_OPEN"],
+    ["cancelled commercial line","UPDATE oms.oms_order_lines SET cancelled_quantity=1","HISTORICAL_PROJECTION_COMMERCIAL_UNPROVEN"],
+    ["carrier label only","UPDATE wms.carrier_tracking_events SET dispatch_evidence='not_confirmed'","WMS_DISPATCH_CARRIER_PROOF_REQUIRED"],
+  ])("refuses %s without any mutation",async(_name,patch,code)=>{
+    await queuedProjectionFixture();
+    await pool.query(patch);
+    const before=await projectionSnapshot();
+    const fence=vi.fn(async()=>async()=>undefined);
+    const repo=new ReviewedHistoricalShipmentProjectionRepository(pool,fence);
+    await expect(repo.run(projectionInput)).rejects.toMatchObject({code});
+    expect(await projectionSnapshot()).toEqual(before);expect(fence).not.toHaveBeenCalled();
+  });
+  it.each([true,false])("accepts retained canonical request link only with exact member and legacy header: %s",async(exact)=>{
+    await queuedProjectionFixture(true);
+    // A legacy physical package header may retain a different compatibility
+    // request pointer; the current physical member remains authoritative.
+    await pool.query(`INSERT INTO wms.shipment_requests VALUES(8000,70,'shipped',90),(8001,70,'shipped',90);
+      INSERT INTO wms.shipment_request_items VALUES(300,8001);
+      UPDATE wms.physical_shipments SET shipment_request_id=8000;`);
+    await pool.query("INSERT INTO wms.shipping_provider_label_links(shipping_provider_label_id,shipment_request_id,source) VALUES(1000,$1,'canonical_request_identity')",[exact?8001:8000]);
+    if(!exact)await pool.query("UPDATE wms.physical_shipments SET shipment_request_id=NULL WHERE id=700");
+    const repo=new ReviewedHistoricalShipmentProjectionRepository(pool,async()=>async()=>undefined);
+    const before=await projectionSnapshot();
+    if(exact)expect((await repo.run(projectionInput)).status).toBe("ready");
+    else await expect(repo.run(projectionInput)).rejects.toMatchObject({code:"HISTORICAL_PROJECTION_LABEL_UNPROVEN"});
+    expect(await projectionSnapshot()).toEqual(before);
+  });
+  it("rejects an unexpected provider-work write inside the projection transaction",async()=>{
+    await queuedProjectionFixture();
+    const before=await projectionSnapshot();
+    const repo=new ReviewedHistoricalShipmentProjectionRepository(pool,async client=>{
+      await client.query("INSERT INTO oms.channel_fulfillment_pushes(id,oms_order_id,physical_shipment_id,push_status) VALUES(1500,900,700,'pending')");
+      return async()=>undefined;
+    });
+    const ready=await repo.run(projectionInput);
+    await expect(repo.run(projectionInput,ready.reviewHash)).rejects.toMatchObject({code:"HISTORICAL_PROJECTION_EFFECT_CHANGED"});
+    expect(await projectionSnapshot()).toEqual(before);
+  });
+  it("hash-fences a valid but changed carrier review before projection",async()=>{
+    await queuedProjectionFixture();
+    const repo=new ReviewedHistoricalShipmentProjectionRepository(pool,async()=>async()=>undefined);
+    const ready=await repo.run(projectionInput);
+    await pool.query("UPDATE wms.carrier_dispatch_commands SET result_evidence=result_evidence||'{\"reason\":\"new review\"}'::jsonb");
+    const before=await projectionSnapshot();
+    await expect(repo.run(projectionInput,ready.reviewHash)).rejects.toMatchObject({code:"HISTORICAL_PROJECTION_REVIEW_CHANGED"});
+    expect(await projectionSnapshot()).toEqual(before);
+  });
+  it("concurrent approved projection attempts cannot commit two receipts",async()=>{
+    await queuedProjectionFixture();
+    let release!:()=>void;let reached!:()=>void;
+    const resume=new Promise<void>(resolve=>{release=resolve}),entered=new Promise<void>(resolve=>{reached=resolve});
+    const firstRepo=new ReviewedHistoricalShipmentProjectionRepository(pool,async()=>{reached();await resume;return async()=>undefined});
+    const secondRepo=new ReviewedHistoricalShipmentProjectionRepository(pool,async()=>async()=>undefined);
+    const ready=await firstRepo.run(projectionInput);
+    const first=firstRepo.run(projectionInput,ready.reviewHash);
+    let second:Promise<Awaited<ReturnType<typeof secondRepo.run>>|{code:unknown}>|undefined;
+    try{
+      await entered;
+      second=secondRepo.run(projectionInput,ready.reviewHash).catch(error=>({code:error?.code}));
+      // Allow a genuine overlapping lock attempt, then release the winner.
+      for(let i=0;i<30;i++){
+        const wait=(await pool.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'")).rows[0].n;
+        if(wait>0)break;
+        await new Promise(resolve=>setTimeout(resolve,10));
+      }
+      release();
+      expect((await first).status).toBe("projected");
+      const result=await second;
+      if("status" in result) expect(result.status).toBe("already_projected");
+      else expect(["40001","55P03","HISTORICAL_PROJECTION_HEADER_UNPROVEN"]).toContain(result.code);
+      expect((await pool.query("SELECT count(*)::int AS n FROM wms.historical_shipment_projection_receipts")).rows).toEqual([{n:1}]);
+    }finally{release();await first.catch(()=>undefined);await second;}
+  });
+  it("rolls back header and receipt when publication proof or review hash changes",async()=>{
+    await queuedProjectionFixture();
+    const fence=vi.fn(async()=>async()=>{throw Object.assign(new Error("Exposure changed"),{code:"HISTORICAL_DISPATCH_EXPOSURE_CHANGED"})});
+    const repo=new ReviewedHistoricalShipmentProjectionRepository(pool,fence);
+    const before=await projectionSnapshot();const ready=await repo.run(projectionInput);
+    await expect(repo.run(projectionInput,"b".repeat(64))).rejects.toMatchObject({code:"HISTORICAL_PROJECTION_REVIEW_CHANGED"});
+    expect(await projectionSnapshot()).toEqual(before);expect(fence).not.toHaveBeenCalled();
+    await expect(repo.run(projectionInput,ready.reviewHash)).rejects.toMatchObject({code:"HISTORICAL_DISPATCH_EXPOSURE_CHANGED"});
+    expect(await projectionSnapshot()).toEqual(before);
+  });
   it("admits exact reviewed parked carrier proof only to a historical whole-source command",async()=>{
     await allocation(); await parkReviewedCarrierEvidence();
     const before=await snapshot();
