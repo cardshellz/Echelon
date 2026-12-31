@@ -33241,10 +33241,16 @@ CREATE TABLE membership.promotions (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     discount_codes text DEFAULT 'block_on_promo_prices'::text NOT NULL,
+    tag_bg_color text,
+    tag_text_color text,
+    message_text_color text,
     CONSTRAINT promotions_discount_codes_known CHECK ((discount_codes = ANY (ARRAY['block_when_discounted'::text, 'block_on_promo_prices'::text, 'allow'::text]))),
     CONSTRAINT promotions_ends_time_format CHECK (((ends_time IS NULL) OR (ends_time ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'::text))),
+    CONSTRAINT promotions_message_text_color_hex CHECK (((message_text_color IS NULL) OR (message_text_color ~ '^#[0-9A-Fa-f]{6}$'::text))),
     CONSTRAINT promotions_starts_time_format CHECK (((starts_time IS NULL) OR (starts_time ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'::text))),
     CONSTRAINT promotions_status_known CHECK ((status = ANY (ARRAY['draft'::text, 'scheduled'::text, 'cancelled'::text]))),
+    CONSTRAINT promotions_tag_bg_color_hex CHECK (((tag_bg_color IS NULL) OR (tag_bg_color ~ '^#[0-9A-Fa-f]{6}$'::text))),
+    CONSTRAINT promotions_tag_text_color_hex CHECK (((tag_text_color IS NULL) OR (tag_text_color ~ '^#[0-9A-Fa-f]{6}$'::text))),
     CONSTRAINT promotions_window_order CHECK ((starts_on <= ends_on))
 );
 
@@ -45737,6 +45743,34 @@ ALTER TABLE wms.fulfillment_plans ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTI
 
 
 --
+-- Name: historical_shipment_projection_receipts; Type: TABLE; Schema: wms; Owner: -
+--
+
+CREATE TABLE wms.historical_shipment_projection_receipts (
+    shipment_id integer NOT NULL,
+    physical_shipment_id bigint NOT NULL,
+    label_id bigint NOT NULL,
+    carrier_command_id bigint NOT NULL,
+    review_hash character varying(64) NOT NULL,
+    evidence jsonb NOT NULL,
+    committed_at timestamp with time zone NOT NULL,
+    CONSTRAINT historical_shipment_projection_recei_physical_shipment_id_check CHECK ((physical_shipment_id > 0)),
+    CONSTRAINT historical_shipment_projection_receipt_carrier_command_id_check CHECK ((carrier_command_id > 0)),
+    CONSTRAINT historical_shipment_projection_receipts_evidence_check CHECK ((jsonb_typeof(evidence) = 'object'::text)),
+    CONSTRAINT historical_shipment_projection_receipts_label_id_check CHECK ((label_id > 0)),
+    CONSTRAINT historical_shipment_projection_receipts_review_hash_check CHECK (((review_hash)::text ~ '^[a-f0-9]{64}$'::text)),
+    CONSTRAINT historical_shipment_projection_receipts_shipment_id_check CHECK ((shipment_id > 0))
+);
+
+
+--
+-- Name: TABLE historical_shipment_projection_receipts; Type: COMMENT; Schema: wms; Owner: -
+--
+
+COMMENT ON TABLE wms.historical_shipment_projection_receipts IS 'Exact reviewed WMS compatibility header projection only; immutable package/carrier evidence, not an inventory or provider dispatch receipt.';
+
+
+--
 -- Name: line_fulfillments; Type: TABLE; Schema: wms; Owner: -
 --
 
@@ -57677,6 +57711,38 @@ ALTER TABLE ONLY wms.fulfillment_plan_lines
 
 ALTER TABLE ONLY wms.fulfillment_plans
     ADD CONSTRAINT fulfillment_plans_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: historical_shipment_projection_receipts historical_shipment_projection_receipt_physical_shipment_id_key; Type: CONSTRAINT; Schema: wms; Owner: -
+--
+
+ALTER TABLE ONLY wms.historical_shipment_projection_receipts
+    ADD CONSTRAINT historical_shipment_projection_receipt_physical_shipment_id_key UNIQUE (physical_shipment_id);
+
+
+--
+-- Name: historical_shipment_projection_receipts historical_shipment_projection_receipts_carrier_command_id_key; Type: CONSTRAINT; Schema: wms; Owner: -
+--
+
+ALTER TABLE ONLY wms.historical_shipment_projection_receipts
+    ADD CONSTRAINT historical_shipment_projection_receipts_carrier_command_id_key UNIQUE (carrier_command_id);
+
+
+--
+-- Name: historical_shipment_projection_receipts historical_shipment_projection_receipts_label_id_key; Type: CONSTRAINT; Schema: wms; Owner: -
+--
+
+ALTER TABLE ONLY wms.historical_shipment_projection_receipts
+    ADD CONSTRAINT historical_shipment_projection_receipts_label_id_key UNIQUE (label_id);
+
+
+--
+-- Name: historical_shipment_projection_receipts historical_shipment_projection_receipts_pkey; Type: CONSTRAINT; Schema: wms; Owner: -
+--
+
+ALTER TABLE ONLY wms.historical_shipment_projection_receipts
+    ADD CONSTRAINT historical_shipment_projection_receipts_pkey PRIMARY KEY (shipment_id);
 
 
 --
