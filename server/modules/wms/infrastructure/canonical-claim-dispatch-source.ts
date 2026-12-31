@@ -266,13 +266,27 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
     requireFact(result.rowCount === 1, "WMS_DISPATCH_SOURCE_BIN_CHANGED", "Exact source bin could not be assigned from proved claim custody");
   }
 }
+/** Historical read-only discovery and whole-source proof use the same evidence predicate.
+ * Static SQL references only known aliases command and event; no runtime interpolation. */
+export const reviewedHistoricalCarrierCommandPredicate = `(
+  (command.status='succeeded' AND command.last_error_code IS DISTINCT FROM 'HISTORICAL_CUSTODY_EVIDENCE_ONLY')
+  OR (command.status='review_required' AND command.lease_owner IS NULL AND command.lease_expires_at IS NULL
+    AND (command.last_error_code='CARRIER_DISPATCH_APPLICATION_FAILED' OR (
+      command.last_error_code='HISTORICAL_CUSTODY_EVIDENCE_ONLY'
+      AND command.source='reviewed_historical_tracking'
+      AND command.result_evidence->>'reviewPolicy'='historical_custody_evidence_v1'
+      AND command.result_evidence->>'eventHash'=event.event_hash AND event.event_hash ~ '^[a-f0-9]{64}$'
+      AND command.result_evidence->>'operator'=command.created_by AND BTRIM(command.created_by)<>''
+      AND BTRIM(command.result_evidence->>'reason')<>'' AND command.next_attempt_at IS NULL
+      AND command.succeeded_at IS NULL AND command.attempt_count=0 AND command.consecutive_failure_count=0)))
+)`;
 /**
  * Commercial-label materialization is NOT carrier possession. Only
  * an unadjusted, whole-source, current allocation with positive current carrier
  * evidence is eligible. Never post an aggregate or split source under a guessed
  * physical item identity. The same guard protects normal carrier dispatch and reviewed repair.
  */
-async function assertWholeCarrierConfirmedPhysicalSource(
+export async function assertWholeCarrierConfirmedPhysicalSource(
   client: Parameters<CanonicalClaimDispatchSourceOwner["lockDispatchSource"]>[0]["client"],
   ids: { sourceShipmentItemId: number; orderItemId: number; productVariantId: number;
     physicalShipmentItemId: string; physicalShipmentId: string; quantity: number },
@@ -348,7 +362,9 @@ async function assertWholeCarrierConfirmedPhysicalSource(
   // Commercial label-only records do not authorize custody.
   // Lock the event to fence new FK matches, the label to fence void/supersession,
   // and the command to pin its status until the inventory transaction commits.
-  const carrier = await client.query(`SELECT label.id::text AS label_id, event.id::text AS event_id, command.id::text AS command_id, command.status, command.last_error_code
+  const carrier = await client.query(`SELECT label.id::text AS label_id, event.id::text AS event_id, command.id::text AS command_id, command.status, command.last_error_code,
+      CASE WHEN command.last_error_code='HISTORICAL_CUSTODY_EVIDENCE_ONLY' THEN event.event_hash END AS reviewed_event_hash,
+      CASE WHEN command.last_error_code='HISTORICAL_CUSTODY_EVIDENCE_ONLY' THEN command.result_evidence END AS reviewed_evidence
     FROM wms.shipping_provider_labels label
     JOIN wms.carrier_dispatch_commands command ON command.shipping_provider_label_id=label.id
     JOIN wms.carrier_tracking_events event ON event.id=command.carrier_tracking_event_id
@@ -358,9 +374,8 @@ async function assertWholeCarrierConfirmedPhysicalSource(
       AND label.label_status='active' AND label.voided_at IS NULL AND label.label_direction='outbound'
       AND event.dispatch_evidence='confirmed'
       AND event.normalized_tracking_number=label.normalized_tracking_number
-      AND (command.status='succeeded' OR (${historical
-        ? "command.status='review_required' AND command.last_error_code='CARRIER_DISPATCH_APPLICATION_FAILED' AND command.lease_owner IS NULL AND command.lease_expires_at IS NULL"
-        : "command.status='processing' AND command.lease_expires_at>NOW()"}))
+      AND ${historical ? reviewedHistoricalCarrierCommandPredicate :
+        "(command.status='succeeded' OR (command.status='processing' AND command.lease_expires_at>NOW())) AND command.last_error_code IS DISTINCT FROM 'HISTORICAL_CUSTODY_EVIDENCE_ONLY'"}
       AND matched.id=(SELECT current_match.id FROM wms.carrier_tracking_event_matches current_match
         WHERE current_match.carrier_tracking_event_id=event.id ORDER BY current_match.created_at DESC,current_match.id DESC LIMIT 1)
     ORDER BY event.id LIMIT 2${locked ? " FOR UPDATE OF label,event,command" : ""}`,
@@ -371,7 +386,9 @@ async function assertWholeCarrierConfirmedPhysicalSource(
     || allocation.shipping_provider_label_id === carrier.rows[0].label_id) &&
     (allocation.current_label_id === null || allocation.current_label_id === carrier.rows[0].label_id)),
   "WMS_DISPATCH_ALLOCATION_CONFLICT", "Allocated label and carrier proof differ");
-  return { physical, allocation, carrier: carrier.rows[0] };
+  const { reviewed_event_hash, reviewed_evidence, ...carrierIdentity } = carrier.rows[0];
+  return { physical, allocation, carrier: carrierIdentity,
+    ...(reviewed_event_hash ? { reviewedCarrierEvidence: { eventHash: reviewed_event_hash, evidence: reviewed_evidence } } : {}) };
 }
 
 /**
@@ -546,10 +563,10 @@ async function readRootPartition(
         command.status,command.last_error_code
       FROM wms.shipping_provider_labels label
       JOIN wms.carrier_dispatch_commands command ON command.shipping_provider_label_id=label.id
-        AND (command.status='succeeded' OR ($4::boolean AND (
+        AND ((command.status='succeeded' AND command.last_error_code IS DISTINCT FROM 'HISTORICAL_CUSTODY_EVIDENCE_ONLY') OR ($4::boolean AND (
           ($5::boolean AND command.status='review_required'
             AND command.last_error_code='CARRIER_DISPATCH_APPLICATION_FAILED' AND command.lease_owner IS NULL AND command.lease_expires_at IS NULL)
-          OR (NOT $5::boolean AND command.status='processing' AND command.lease_expires_at>NOW()))))
+          OR (NOT $5::boolean AND command.status='processing' AND command.last_error_code IS DISTINCT FROM 'HISTORICAL_CUSTODY_EVIDENCE_ONLY' AND command.lease_expires_at>NOW()))))
       JOIN wms.carrier_tracking_events event ON event.id=command.carrier_tracking_event_id
       JOIN wms.carrier_tracking_event_matches matched ON matched.carrier_tracking_event_id=event.id
         AND matched.shipping_provider_label_id=label.id AND matched.match_status='matched'
