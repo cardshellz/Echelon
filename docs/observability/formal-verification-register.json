@@ -738,6 +738,28 @@
           "remainingProof": "Read-only exact deployed previews of complete shipped partitions; separately authorize each bounded historical repair and verify every receipt, picked conservation, and unchanged exposure. Queued/held, returned, adjusted, ambiguous partitions remain separate."
         },
         {
+          "invariant": "A duplicate-order-key-reviewed historical partition root can be retained only after exact current ShipStation mapping proof on that root, including when a child is selected. Reviewed children, other review reasons, and changed reviewed mappings are rejected; ordinary dispatch remains strict.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/inventory-availability-dispatch-source-command.integration.test.ts",
+              "caseName": "settles a proven duplicate-order-key reviewed root partition without clearing review or changing other owners"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/inventory-availability-dispatch-source-command.integration.test.ts",
+              "caseName": "fences a root review mapping change between partition child preview and apply"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/historical-partition-member/HistoricalPartitionMember.tla",
+              "configuration": "verification/historical-partition-member/HistoricalPartitionMember.cfg",
+              "caseName": "NoUnprovedReview"
+            }
+          ],
+          "remainingProof": "Re-preview the exact deployed historical flagged-root partition members with the complete current mapping and separate operator authorization. No flag clearing, provider call, or shipment-status changes."
+        },
+        {
           "invariant": "Settled saved-label history-status retries cannot lease new work while the exact upstream package history is in stale-generation human review with no invalidation. Pending/new work, return captures, other errors, expired leases and reopened or invalidated history remain eligible; capture diagnostics distinguish waits from errors.",
           "evidence": [
             {

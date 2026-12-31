@@ -535,7 +535,7 @@ async function readRootPartition(
   const sources = (await client.query(`SELECT item.id, item.shipment_id, item.order_item_id, item.product_variant_id,
       item.qty, item.split_root_shipment_item_id, item.tracking_id, item.commercial_requested_qty,
       item.shipment_item_purpose, item.provider_membership_state, item.replacement_for_order_item_id, item.correction_for_shipment_item_id,
-      header.order_id, header.status, header.held, header.requires_review, header.cancelled_at, header.voided_at,
+      header.order_id, header.status, header.held, header.requires_review, header.review_reason, header.cancelled_at, header.voided_at,
       header.shipment_purpose AS header_purpose, header.replaces_shipment_id, header.external_fulfillment_id, header.tracking_number
     FROM wms.outbound_shipment_items item JOIN wms.outbound_shipments header ON header.id=item.shipment_id
     WHERE item.id=$1 OR item.split_root_shipment_item_id=$1
@@ -548,7 +548,14 @@ async function readRootPartition(
       && item.qty > 0 && (item.commercial_requested_qty === null || item.commercial_requested_qty === item.qty)
       && item.shipment_item_purpose === "customer_fulfillment" && item.provider_membership_state === "authoritative"
       && item.replacement_for_order_item_id === null && item.correction_for_shipment_item_id === null
-      && item.status === "shipped" && !item.held && (!item.requires_review || (historical && historicalMemberId===undefined)) && item.cancelled_at === null && item.voided_at === null
+      && item.status === "shipped" && !item.held
+      // Explicit historical partition repair may retain a duplicate-order-key
+      // review ONLY on its root. The exact current ShipStation review mapping
+      // is proved below for that root, even when a child is selected. Ordinary
+      // dispatch and review-flagged children remain ineligible.
+      && (!item.requires_review || (historical && (historicalMemberId===undefined
+        || (item.id===root.id && item.review_reason==="shipstation_duplicate_order_key_repaired"))))
+      && item.cancelled_at === null && item.voided_at === null
       && item.header_purpose === "customer_fulfillment" && item.replaces_shipment_id === null
       && typeof item.tracking_id === "string" && /^[1-9][0-9]*$/.test(item.tracking_id.trim())
       && item.external_fulfillment_id?.trim() === `shipstation_shipment:${item.tracking_id.trim()}`

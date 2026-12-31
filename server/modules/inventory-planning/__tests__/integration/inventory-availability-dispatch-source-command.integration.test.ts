@@ -540,8 +540,10 @@ await real.query(migration);
         await projectionTx.query("UPDATE wms.outbound_shipments SET status='shipped' WHERE id=90");
         await check();
       }finally{await projectionTx.query("ROLLBACK");projectionTx.release();}
-      if (mode==="custody-only-partition-member") {
+      if (mode==="custody-only-partition-member" || mode==="custody-only-partition-member-reviewed-root") {
         await unpostedPartitionFixture(real);
+        const reviewedRoot=mode==="custody-only-partition-member-reviewed-root";
+        if (reviewedRoot) await flagHistoricalSource("shipstation_duplicate_order_key_repaired",90,real);
         const fullTool=createHistoricalDispatchTool(real);
         const durable=async()=>Promise.all(["inventory.inventory_publication_outbox","inventory.publication_selection_work","oms.order_item_costs",
           "wms.carrier_dispatch_commands","wms.outbound_shipments","wms.outbound_shipment_items","wms.physical_shipment_items",
@@ -555,6 +557,11 @@ await real.query(migration);
         if(!("reviewHash" in selected))throw new Error("Expected child review");
         expect(selected).toMatchObject({plan:{quantity:"2",pickedTargetQtyBefore:"5",physicalOnHandDelta:"0",reservedQuantityDelta:"0"},
           reviewedPartitionMember:{policy:"historical_partition_member_custody_v1",rootId:101}});
+        if (reviewedRoot) expect(selected).toMatchObject({reviewedPartitionMember:{members:expect.arrayContaining([
+          expect.objectContaining({sourceShipmentItemId:101,physicalShipmentItemId:"703",
+            shipmentReview:expect.objectContaining({review_reason:"shipstation_duplicate_order_key_repaired",source_id:101,physical_item_id:"703"})}),
+          expect.objectContaining({sourceShipmentItemId:103,shipmentReview:null}),
+        ])}});
         const first=await fullTool.run({...base,sourceItemId:103,mode:"execute",reviewHash:selected.reviewHash});
         expect(first).toMatchObject({plan:{quantity:"2"}}); expect(await durable()).toEqual(before);
         // A concurrent/earlier member commit invalidates every previously
@@ -720,6 +727,33 @@ await real.query(migration);
   it.each(["strict","custody-only-stale-desired","custody-only-blocked-mapping","custody-only-partial-refund"])("settles exact historical custody with no new provider work (%s)", fullPublicationFixture,60_000);
   it("settles sibling historical custody through the real publication fence without changing correction or carrier command",()=>fullPublicationFixture("custody-only-sibling-correction"),60_000);
   it("settles an exact fully shipped partition member at a time with conservation and real publication fence",()=>fullPublicationFixture("custody-only-partition-member"),60_000);
+  it("settles a proven duplicate-order-key reviewed root partition without clearing review or changing other owners",()=>fullPublicationFixture("custody-only-partition-member-reviewed-root"),60_000);
+  it("fences a root review mapping change between partition child preview and apply",async()=>{
+    await unpostedPartitionFixture();
+    await flagHistoricalSource("shipstation_duplicate_order_key_repaired");
+    await expect(normalDispatch()).rejects.toMatchObject({code:"WMS_DISPATCH_NOT_AUTHORIZED"});
+    const base={...flags,custodyOnly:true,partitionMember:true,sourceItemId:102};
+    const reviewed=await tool().run(base);
+    if(!("reviewHash" in reviewed))throw new Error("Expected exact review proof");
+    // Both identities remain valid but the reviewed mapping has changed.
+    await pool.query("UPDATE wms.outbound_shipments SET shipstation_order_id=999,engine_order_ref='999' WHERE id=90");
+    const before=await snapshot();
+    await expect(tool().run({...base,mode:"execute",reviewHash:reviewed.reviewHash})).rejects.toMatchObject({code:"CLAIM_DISPATCH_REVIEW_CHANGED"});
+    expect(await snapshot()).toEqual(before);expect(hook).not.toHaveBeenCalled();
+  });
+  it.each([
+    ["unknown root review reason","UPDATE wms.outbound_shipments SET review_reason='unknown' WHERE id=90","WMS_DISPATCH_SPLIT_SOURCE_CONFLICT"],
+    ["nonduplicate known root review reason","UPDATE wms.outbound_shipments SET review_reason='shipstation_push_retry_exhausted' WHERE id=90","WMS_DISPATCH_SPLIT_SOURCE_CONFLICT"],
+    ["root review mapping mismatch","UPDATE wms.outbound_shipments SET engine_order_ref='999' WHERE id=90","WMS_DISPATCH_HISTORICAL_REVIEW_UNPROVEN"],
+    ["reviewed child even with matching mapping", "UPDATE wms.outbound_shipments SET requires_review=true,review_reason='shipstation_duplicate_order_key_repaired',shipping_engine='shipstation',shipstation_order_id=998,engine_order_ref='998' WHERE id=91","WMS_DISPATCH_SPLIT_SOURCE_CONFLICT"],
+  ])("partition-member refuses an unproved or out-of-scope review (%s)",async(_name,sql,code)=>{
+    await unpostedPartitionFixture();
+    await flagHistoricalSource("shipstation_duplicate_order_key_repaired");
+    await pool.query(sql);
+    const before=await snapshot();
+    await expect(tool().run({...flags,custodyOnly:true,partitionMember:true,sourceItemId:102})).rejects.toMatchObject({code});
+    expect(await snapshot()).toEqual(before);expect(hook).not.toHaveBeenCalled();
+  });
   it("previews a selected child against the complete unposted partition without changing inventory or carrier commands",async()=>{
     await unpostedPartitionFixture();
     const before=await snapshot();
