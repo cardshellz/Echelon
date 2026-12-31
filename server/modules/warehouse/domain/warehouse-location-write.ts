@@ -181,3 +181,39 @@ export function parseWarehouseLocationPatch(value: unknown): WarehouseLocationPa
   }
   return output as WarehouseLocationPatch;
 }
+
+const replenishmentFeederSchema = z.object({
+  expectedParentLocationId: postgresId.nullable(),
+  parentLocationId: postgresId.nullable(),
+}).strict();
+
+export type WarehouseReplenishmentFeederWrite = z.infer<typeof replenishmentFeederSchema>;
+
+export function parseWarehouseReplenishmentFeederWrite(value: unknown): WarehouseReplenishmentFeederWrite {
+  const parsed = replenishmentFeederSchema.safeParse(value);
+  if (!parsed.success) {
+    throw new WarehouseLocationWriteError(
+      "Provide both the current and requested designated feeder (null means no designated feeder).",
+      400,
+      "WAREHOUSE_REPLEN_FEEDER_INVALID_REQUEST",
+    );
+  }
+  return parsed.data;
+}
+
+/** Translate the database's exact relationship/admission guard into a stable
+ * operator-facing conflict; never turn unrelated SQL failures into validation. */
+export function warehouseReplenishmentFeederConflict(error: unknown): WarehouseLocationWriteError | undefined {
+  const candidate = error as { code?: string; constraint?: string; message?: string; cause?: unknown } | null;
+  if (!candidate || typeof candidate !== "object") return undefined;
+  if (candidate.code === "55000" && candidate.message === "CUTOVER_CONFIGURATION_FROZEN") {
+    return new WarehouseLocationWriteError("Warehouse configuration is temporarily frozen for an inventory authority cutover. Retry after the cutover is complete.", 409, "CUTOVER_CONFIGURATION_FROZEN");
+  }
+  if (candidate.code === "23514" && candidate.constraint?.startsWith("warehouse_replen_feeder_")) {
+    return new WarehouseLocationWriteError(candidate.message || "The designated replenishment feeder cannot be changed.",
+      409, candidate.constraint.toUpperCase());
+  }
+  return candidate.cause && candidate.cause !== error
+    ? warehouseReplenishmentFeederConflict(candidate.cause)
+    : undefined;
+}

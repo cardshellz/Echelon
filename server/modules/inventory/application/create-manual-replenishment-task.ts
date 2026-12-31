@@ -72,6 +72,7 @@ export function manualReplenishmentIdentityRejection(input: {
         warehouseId: number | null;
         isActive: number;
         isPickable: number;
+        parentLocationId?: number | null;
         cycleCountFreezeId: number | null;
       }
     | undefined;
@@ -96,6 +97,11 @@ export function manualReplenishmentIdentityRejection(input: {
     return {
       code: "MANUAL_REPLEN_CROSS_WAREHOUSE",
       message: "Source and destination must be in the same warehouse",
+    };
+  if (input.replenMethod !== "pallet_drop" && to.parentLocationId != null && from.id !== to.parentLocationId)
+    return {
+      code: "MANUAL_REPLEN_DESIGNATED_FEEDER_MISMATCH",
+      message: "The replenishment source does not match the destination's designated reserve feeder.",
     };
   if (from.id === to.id && input.replenMethod !== "case_break")
     return {

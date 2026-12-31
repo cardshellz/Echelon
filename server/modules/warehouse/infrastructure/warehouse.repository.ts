@@ -29,6 +29,9 @@ import {
   validateWarehouseLocationIntegrity,
 } from "../domain/location-integrity";
 
+import { WarehouseLocationWriteError, type WarehouseReplenishmentFeederWrite } from "../domain/warehouse-location-write";
+import { persistAuditEvent } from "../../../infrastructure/auditLogger";
+
 type Tx = typeof db | any;
 
 // ==========================================
@@ -171,6 +174,10 @@ export async function getWarehouseLocationByCode(code: string, tx: Tx = db): Pro
 }
 
 export async function createWarehouseLocation(location: InsertWarehouseLocation | Omit<InsertWarehouseLocation, 'code'>, tx: Tx = db): Promise<WarehouseLocation> {
+  if (location.parentLocationId != null) {
+    throw new WarehouseLocationWriteError("Create the location first, then configure its designated feeder using the feeder editor.",
+      400, "WAREHOUSE_REPLEN_FEEDER_OWNER_REQUIRED");
+  }
   const normalized = normalizeLocationInput(location);
   const rawCode = ('code' in normalized && normalized.code) ? normalized.code : generateLocationCode(normalized as any);
   const code = rawCode.toUpperCase().trim();
@@ -207,6 +214,43 @@ export async function updateWarehouseLocation(id: number, updates: Partial<Omit<
   return result[0] || null;
 }
 
+/** Configure exactly one pick bin, never by generic metadata or a guessed source.
+ * The guarded database invariant also covers other task-entry/relocation paths
+ * and rejects active work while the destination is exclusively locked. */
+export async function setWarehouseReplenishmentFeeder(
+  id: number, command: WarehouseReplenishmentFeederWrite, actor: string, database = db,
+): Promise<WarehouseLocation | null> {
+  if (!actor) throw new WarehouseLocationWriteError("A signed-in operator is required.", 401, "WAREHOUSE_REPLEN_FEEDER_ACTOR_REQUIRED");
+  return database.transaction(async (tx) => {
+    await tx.execute(sql`SET LOCAL lock_timeout = '1500ms';`);
+    await tx.execute(sql`SET LOCAL statement_timeout = '5s';`);
+    const ids = Array.from(new Set([id, command.expectedParentLocationId, command.parentLocationId]
+      .filter((value): value is number => value != null))).sort((a,b) => a-b);
+    const rows = await tx.select().from(warehouseLocations)
+      .where(inArray(warehouseLocations.id, ids)).orderBy(asc(warehouseLocations.id)).for("update");
+    const current = rows.find(row => row.id === id);
+    if (!current) return null;
+    if (current.parentLocationId !== command.expectedParentLocationId) {
+      throw new WarehouseLocationWriteError("The designated feeder changed. Refresh this location before saving.",
+        409, "WAREHOUSE_REPLEN_FEEDER_STALE", { destinationId: id });
+    }
+    if (current.parentLocationId === command.parentLocationId) return current;
+    if (command.parentLocationId === id || (command.parentLocationId !== null && !rows.some(row=>row.id===command.parentLocationId))) {
+      throw new WarehouseLocationWriteError("Select an existing reserve feeder other than the destination.",
+        400, "WAREHOUSE_REPLEN_FEEDER_INVALID_SOURCE");
+    }
+    const [updated] = await tx.update(warehouseLocations)
+      .set({ parentLocationId: command.parentLocationId, updatedAt: new Date() })
+      .where(eq(warehouseLocations.id, id)).returning();
+    if (!updated) throw new WarehouseLocationWriteError("The destination changed during this request.", 409, "WAREHOUSE_REPLEN_FEEDER_STALE");
+    await persistAuditEvent(tx, {
+      actor, action: "warehouse.replenishment_feeder.changed", target: `warehouse.location:${id}`,
+      changes: { before: { parentLocationId: current.parentLocationId }, after: { parentLocationId: updated.parentLocationId } },
+      context: { warehouseId: current.warehouseId, destinationId: id, destinationCode: current.code },
+    }, { emitStructuredLog: false });
+    return updated;
+  });
+}
 export async function deleteWarehouseLocation(id: number, tx: Tx = db): Promise<boolean> {
   const result = await tx.delete(warehouseLocations).where(eq(warehouseLocations.id, id)).returning();
   return result.length > 0;

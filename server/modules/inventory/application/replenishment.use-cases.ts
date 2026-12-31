@@ -1974,7 +1974,7 @@ export class ReplenishmentUseCases {
         if (!currentTask) throw new Error(`Replen task ${taskId} not found after lock acquisition`);
 
         const replenMethod = await this.resolveTaskExecutionMethod(tx, currentTask as ReplenTask);
-        if (currentTask.executionMode === "inline" && currentTask.toLocationId != null) {
+        if (replenMethod !== "pallet_drop" && currentTask.toLocationId != null) {
           const feeder = await tx.execute(sql`SELECT parent_location_id FROM warehouse.warehouse_locations WHERE id=${currentTask.toLocationId} FOR SHARE`);
           this.assertExpectedReplenSource(currentTask as ReplenTask, feeder.rows?.[0]?.parent_location_id);
         }
