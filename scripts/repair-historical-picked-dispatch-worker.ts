@@ -9,6 +9,7 @@ import type { CanonicalClaimDispatchBeforeCommit } from "../server/modules/inven
 import { canonicalClaimDispatchSourceRequestSchema, assertCommittedPartitionSiblingDispatchPg } from "../server/modules/inventory-planning/inventory-availability-dispatch-source-command.api";
 import type { Flags } from "./repair-historical-picked-dispatch-cli";
 import { readHistoricalUnaffectedLineReturnProof } from "../server/modules/returns/historical-unrefunded-line.api";
+import { readHistoricalSiblingRefundAttribution } from "../server/modules/oms/historical-refund-attribution.api";
 
 function fail(code: string, message: string): never { throw Object.assign(new Error(message), { code }); }
 function requireFact(condition: boolean, code: string, message: string): asserts condition {
@@ -70,6 +71,8 @@ export function createHistoricalDispatchProof(owner: WmsCanonicalClaimDispatchSo
     const unaffectedLineReturnProof= commercial.financial_status === "partially_refunded"
       ? await readHistoricalUnaffectedLineReturnProof(client,{wmsOrderId:command.orderId,wmsOrderItemId:command.orderItemId,
         omsOrderId:commercial.oms_order_id,omsOrderLineId:commercial.line_id}) : null;
+    const siblingRefundAttribution= commercial.financial_status === "partially_refunded"
+      ? await readHistoricalSiblingRefundAttribution(client,{omsOrderId:commercial.oms_order_id,omsOrderLineId:commercial.line_id}) : null;
     // All remaining physical source rows for the line must be accounted for.
     // Ordinary historical customer sources with reversals, split lineage or
     // previous legacy shipment debit are review-only, including voided debits.
@@ -171,7 +174,7 @@ export function createHistoricalDispatchProof(owner: WmsCanonicalClaimDispatchSo
     const costs = await inventory.loadDispatchCosts({ client, costIds: plan.resources.flatMap((resource) =>
       resource.lots.flatMap((lot) => lot.picks.map((pick) => pick.orderItemCostId))) });
     return { wmsProof, commercial, physical, activated, costs, settledSiblings,
-      ...(unaffectedLineReturnProof ? { unaffectedLineReturnProof } : {}) };
+      ...(unaffectedLineReturnProof ? { unaffectedLineReturnProof, siblingRefundAttribution } : {}) };
   };
 }
 

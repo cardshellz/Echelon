@@ -105,8 +105,17 @@ only if its exact OMS authority still equals the complete WMS quantity, its own
 cancelled and refunded quantities are zero, and the Returns owner proves zero
 allocated return quantity, no WMS or OMS return item, no attributable or
 ambiguous return journal, and no unallocated return header/item/case on the
-order. The entire return proof is hash-bound and rechecked under the exact
-locked serializable apply. A later return fails the review.
+order. A local zero is not proof of a provider's line attribution. The OMS
+owner additionally requires a supported Shopify order, its complete durable
+refund financial-event ledger (cumulative cents equal the OMS refund amount),
+unique succeeded refund-specific inbox receipts from the exact store and order,
+positive explicit refund-line arrays, exact matching canonical sibling line
+adjustments and cumulative line refund quantities. Zero-detail (including
+money-only or unclassified), missing, unknown-disposition, mismatched, duplicate
+or failed receipts are refused; eBay and other channels without this proof are
+intentionally excluded. The entire provider attribution and return proof are
+hash-bound and rechecked under the exact locked serializable apply. A later
+return or changed provider evidence fails the review.
 
 This does not admit fully refunded orders, refunded or cancelled lines,
 partial/current fulfillment, split allocations, cancelled or queued header
