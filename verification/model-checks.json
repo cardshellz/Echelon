@@ -737,6 +737,18 @@
       "invariant": "NoExposureChange"
     },
     {
+      "model": "verification/historical-partition-member/HistoricalPartitionMember.tla",
+      "configuration": "verification/historical-partition-member/ignore-root-review.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedReview"
+    },
+    {
+      "model": "verification/historical-partition-member/HistoricalPartitionMember.tla",
+      "configuration": "verification/historical-partition-member/allow-child-review.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedReview"
+    },
+    {
       "model": "verification/saved-label-history-wait/SavedLabelHistoryWait.tla",
       "configuration": "verification/saved-label-history-wait/SavedLabelHistoryWait.cfg",
       "expected": "pass"
