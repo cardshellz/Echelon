@@ -663,6 +663,39 @@
             }
           ],
           "remainingProof": "Verify ordinary deployed scheduler skips exact waiting packages, other eligible work proceeds, and a physically resolved correction naturally resumes; no forced production correction or provider call."
+        },
+        {
+          "invariant": "Reviewed custody-only reconciliation of an independently carrier-confirmed whole source must be fenced from an open correction on another line of the same package and order, require its exact current revision, and leave the correction, carrier command, physical inventory, costs and channel exposure unchanged.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/inventory-availability-dispatch-source-command.integration.test.ts",
+              "caseName": "custody-only previews a confirmed whole source independently of a different open corrective pick without changing that correction or command"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/inventory-availability-dispatch-source-command.integration.test.ts",
+              "caseName": "binds the other correction revision in the reviewed hash and rolls back changes"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/inventory-availability-dispatch-source-command.integration.test.ts",
+              "caseName": "settles sibling historical custody through the real publication fence without changing correction or carrier command"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/historical-sibling-custody/HistoricalSiblingCustody.tla",
+              "configuration": "verification/historical-sibling-custody/HistoricalSiblingCustody.cfg",
+              "caseName": "NoUnreviewedSettlement"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/historical-sibling-custody/HistoricalSiblingCustody.tla",
+              "configuration": "verification/historical-sibling-custody/HistoricalSiblingCustody.cfg",
+              "caseName": "NoOtherOwnerChanges"
+            }
+          ],
+          "remainingProof": "Verify actual deployed exact source previews and independently check only separately approved historical custody settlements; no forced corrective pick, carrier retry or provider action."
         }
       ]
     },

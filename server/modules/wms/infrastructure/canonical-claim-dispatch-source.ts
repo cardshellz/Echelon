@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { assertShipmentNotRetiredPg } from "../../inventory-planning/cutover-retired-work.api";
+import { exactCarrierPickCorrectionWaitPredicate } from "../carrier-dispatch-correction-read.api";
 import { WMS_WAREHOUSE_STATUS_VALUES } from "@shared/enums/order-status";
 import { canonicalClaimDispatchCommandSchema, canonicalClaimDispatchEvidenceSchema, type CanonicalClaimDispatchEvidence } from "@shared/types/inventory-availability-dispatch";
 import type { CanonicalClaimDispatchSourceOwner } from "../../inventory-planning/inventory-availability-dispatch.port.api";
@@ -52,7 +53,8 @@ function parse<T>(schema: z.ZodType<T>, value: unknown, entity: string): T {
  */
 export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispatchSourceOwner, CanonicalClaimDispatchSourcePreparationOwner {
   /** Explicit repair mode never activates automatically in the shipment scheduler. */
-  constructor(private readonly reviewedHistorical = false) {}
+  constructor(private readonly reviewedHistorical = false,
+    private readonly allowHistoricalSiblingWait = false) {}
 
   async historicalProof(client: Parameters<CanonicalClaimDispatchSourceOwner["lockDispatchSource"]>[0]["client"],
     command: import("@shared/types/inventory-availability-dispatch").CanonicalClaimDispatchCommand, locked: boolean) {
@@ -69,7 +71,7 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
         "WMS_DISPATCH_SPLIT_IDENTITY_CHANGED", "Root source no longer maps to the reviewed physical package");
       return { ...proof, allocation: proof.target.allocation, partition: proof.members };
     }
-    const proof = await assertWholeCarrierConfirmedPhysicalSource(client, ids, locked, true);
+    const proof = await assertWholeCarrierConfirmedPhysicalSource(client, ids, locked, true, this.allowHistoricalSiblingWait);
     const shipmentReview = await assertHistoricalShipmentReviewMapping(client, ids.sourceShipmentItemId, ids.physicalShipmentItemId);
     return { ...proof, partition: null, shipmentReview };
   }
@@ -223,7 +225,7 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
       if (!partitioned && (this.reviewedHistorical || physicalItem.package_allocation_entry_id !== null)) await assertWholeCarrierConfirmedPhysicalSource(client, {
         sourceShipmentItemId: source.id, orderItemId: item.id, productVariantId: command.productVariantId,
         physicalShipmentItemId: identity.id, physicalShipmentId: identity.physical_shipment_id, quantity: source.qty,
-      }, locked, this.reviewedHistorical);
+      }, locked, this.reviewedHistorical, this.allowHistoricalSiblingWait);
       // The ordinary header guard remains fail-closed. Historical mode may
       // settle only independently proven shipped custody, never clear a flag
       // or authorize a provider action. The partition path checks every member.
@@ -290,7 +292,7 @@ export async function assertWholeCarrierConfirmedPhysicalSource(
   client: Parameters<CanonicalClaimDispatchSourceOwner["lockDispatchSource"]>[0]["client"],
   ids: { sourceShipmentItemId: number; orderItemId: number; productVariantId: number;
     physicalShipmentItemId: string; physicalShipmentId: string; quantity: number },
-  locked: boolean, historical: boolean,
+  locked: boolean, historical: boolean, allowHistoricalSiblingWait = false,
 ) {
   const physical = (await client.query(`SELECT item.package_allocation_entry_id::text AS entry_id,
       item.label_replacement_source_item_id, item.legacy_wms_shipment_item_id, item.shipment_request_item_id::text,
@@ -362,7 +364,19 @@ export async function assertWholeCarrierConfirmedPhysicalSource(
   // Commercial label-only records do not authorize custody.
   // Lock the event to fence new FK matches, the label to fence void/supersession,
   // and the command to pin its status until the inventory transaction commits.
+  // Only explicit custody-neutral whole-source history can use the confirmed
+  // event of a command waiting on a different line. Normal dispatch, partitions
+  // and historical header projection never use this admission path.
+  const siblingWait = historical && allowHistoricalSiblingWait;
+  const historicalPredicate = siblingWait
+    ? `(${reviewedHistoricalCarrierCommandPredicate} OR (
+        command.status='retry_scheduled' AND command.last_error_code='PICK_CORRECTION_REQUIRED'
+        AND command.lease_owner IS NULL AND command.lease_expires_at IS NULL
+        AND command.next_attempt_at IS NOT NULL AND command.succeeded_at IS NULL
+        AND event.event_hash ~ '^[a-f0-9]{64}$' AND ${exactCarrierPickCorrectionWaitPredicate}))`
+    : reviewedHistoricalCarrierCommandPredicate;
   const carrier = await client.query(`SELECT label.id::text AS label_id, event.id::text AS event_id, command.id::text AS command_id, command.status, command.last_error_code,
+      ${siblingWait ? "CASE WHEN command.status='retry_scheduled' THEN event.event_hash END AS sibling_event_hash, CASE WHEN command.status='retry_scheduled' THEN matched.id::text END AS sibling_match_id," : ""}
       CASE WHEN command.last_error_code='HISTORICAL_CUSTODY_EVIDENCE_ONLY' THEN event.event_hash END AS reviewed_event_hash,
       CASE WHEN command.last_error_code='HISTORICAL_CUSTODY_EVIDENCE_ONLY' THEN command.result_evidence END AS reviewed_evidence
     FROM wms.shipping_provider_labels label
@@ -374,7 +388,7 @@ export async function assertWholeCarrierConfirmedPhysicalSource(
       AND label.label_status='active' AND label.voided_at IS NULL AND label.label_direction='outbound'
       AND event.dispatch_evidence='confirmed'
       AND event.normalized_tracking_number=label.normalized_tracking_number
-      AND ${historical ? reviewedHistoricalCarrierCommandPredicate :
+      AND ${historical ? historicalPredicate :
         "(command.status='succeeded' OR (command.status='processing' AND command.lease_expires_at>NOW())) AND command.last_error_code IS DISTINCT FROM 'HISTORICAL_CUSTODY_EVIDENCE_ONLY'"}
       AND matched.id=(SELECT current_match.id FROM wms.carrier_tracking_event_matches current_match
         WHERE current_match.carrier_tracking_event_id=event.id ORDER BY current_match.created_at DESC,current_match.id DESC LIMIT 1)
@@ -386,8 +400,50 @@ export async function assertWholeCarrierConfirmedPhysicalSource(
     || allocation.shipping_provider_label_id === carrier.rows[0].label_id) &&
     (allocation.current_label_id === null || allocation.current_label_id === carrier.rows[0].label_id)),
   "WMS_DISPATCH_ALLOCATION_CONFLICT", "Allocated label and carrier proof differ");
-  const { reviewed_event_hash, reviewed_evidence, ...carrierIdentity } = carrier.rows[0];
+  const { reviewed_event_hash, reviewed_evidence, sibling_event_hash, sibling_match_id, ...carrierIdentity } = carrier.rows[0];
+  let siblingCorrectionEvidence: Record<string, unknown> | null = null;
+  if (siblingWait && carrierIdentity.status === "retry_scheduled") {
+    // Bind one open correction on a DIFFERENT ordinary line of this exact
+    // package and WMS order. Lock the correction and member after the owning
+    // order/package/command locks. Settlement never changes either of them.
+    const blocked = await client.query(`SELECT correction.id AS correction_id, correction.revision, correction.state,
+        correction.physical_shipment_id::text AS correction_package_id, correction.declared_quantity,
+        sibling.id::text AS physical_item_id, sibling.wms_order_item_id AS order_item_id,
+        sibling.quantity_shipped, sibling.product_variant_id, sibling.shipment_item_purpose,
+        sibling.replacement_for_order_item_id, sibling.correction_for_physical_shipment_item_id::text,
+        sibling.label_replacement_source_item_id, sibling_line.order_id AS sibling_order_id,
+        target_line.order_id AS target_order_id,
+        EXISTS(SELECT 1 FROM wms.physical_shipment_item_quantity_adjustments adj WHERE adj.physical_shipment_item_id=sibling.id) AS adjusted
+      FROM wms.physical_shipment_items sibling
+      JOIN wms.order_items sibling_line ON sibling_line.id=sibling.wms_order_item_id
+      JOIN wms.order_items target_line ON target_line.id=$2
+      JOIN wms.pick_corrections correction ON correction.order_item_id=sibling.wms_order_item_id
+        AND correction.state<>'resolved'
+      WHERE sibling.physical_shipment_id=$1
+        AND NOT EXISTS(SELECT 1 FROM wms.physical_shipment_items other
+          LEFT JOIN wms.order_items other_line ON other_line.id=other.wms_order_item_id
+          WHERE other.physical_shipment_id=$1 AND other_line.order_id IS DISTINCT FROM target_line.order_id)
+      ORDER BY sibling.id,correction.id LIMIT 2${locked ? " FOR UPDATE OF sibling,correction" : ""}`,
+      [ids.physicalShipmentId,ids.orderItemId]);
+    requireFact(!blocked.rows.some((row) => row.order_item_id === ids.orderItemId),
+      "PICK_CORRECTION_REQUIRED", "The target line itself is waiting for a corrective pick");
+    const sibling = blocked.rows[0];
+    requireFact(blocked.rows.length === 1 && sibling.order_item_id !== ids.orderItemId
+      && sibling.physical_item_id !== ids.physicalShipmentItemId
+      && sibling.correction_package_id === ids.physicalShipmentId
+      && sibling.sibling_order_id === sibling.target_order_id
+      && ["confirmation_required","picking_required"].includes(sibling.state)
+      && sibling.declared_quantity > 0 && sibling.quantity_shipped > 0
+      && sibling.shipment_item_purpose === "customer_fulfillment"
+      && sibling.replacement_for_order_item_id === null && sibling.correction_for_physical_shipment_item_id === null
+      && sibling.label_replacement_source_item_id === null && !sibling.adjusted
+      && typeof sibling_event_hash === "string" && /^[a-f0-9]{64}$/.test(sibling_event_hash) && typeof sibling_match_id === "string",
+    "WMS_DISPATCH_SIBLING_CORRECTION_PROOF_REQUIRED", "Carrier retry is not independently proven to wait on exactly one other current line of this package and order");
+    siblingCorrectionEvidence = { policy:"historical_custody_sibling_correction_wait_v1",
+      eventHash:sibling_event_hash, matchId:sibling_match_id, sibling };
+  }
   return { physical, allocation, carrier: carrierIdentity,
+    ...(siblingCorrectionEvidence ? { siblingCorrectionEvidence } : {}),
     ...(reviewed_event_hash ? { reviewedCarrierEvidence: { eventHash: reviewed_event_hash, evidence: reviewed_evidence } } : {}) };
 }
 
