@@ -321,6 +321,17 @@ describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owne
       INSERT INTO oms.channel_fulfillment_push_items VALUES(1401,1400,701,800,5);
       INSERT INTO oms.package_allocation_commercial_fulfillment_activations VALUES(1402,202,1400);`);
   }
+  async function siblingCorrectionWait(targetPool = pool) {
+    await targetPool.query(`INSERT INTO wms.order_items(id,order_id,product_id,quantity,picked_quantity,fulfilled_quantity,status,on_hold,requires_shipping)
+        VALUES(72,70,105,2,0,2,'completed',false,1);
+      INSERT INTO wms.physical_shipment_items(id,physical_shipment_id,wms_order_item_id,product_variant_id,quantity_shipped)
+        VALUES(702,700,72,105,2);
+      INSERT INTO wms.pick_corrections(order_item_id,physical_shipment_id,declared_quantity,state,created_at,updated_at)
+        VALUES(72,700,2,'confirmation_required',NOW(),NOW());
+      UPDATE wms.carrier_tracking_events SET event_hash=repeat('e',64);
+      UPDATE wms.carrier_dispatch_commands SET status='retry_scheduled',last_error_code='PICK_CORRECTION_REQUIRED',
+        lease_owner=NULL,lease_expires_at=NULL,next_attempt_at=NOW(),attempt_count=10;`);
+  }
   async function snapshot() {
     return Promise.all(["wms.outbound_shipment_items","inventory.inventory_levels","inventory.inventory_lots","oms.order_item_costs",
       "inventory.availability_claim_lines","inventory.availability_claim_resources","inventory.availability_claim_lot_allocations",
@@ -435,7 +446,7 @@ describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owne
       INSERT INTO oms.channel_fulfillment_push_items VALUES(1401,1400,703,800,1);
       INSERT INTO oms.package_allocation_commercial_fulfillment_activations VALUES(1402,202,1400);`);
   }
-  it.each(["strict","custody-only-stale-desired","custody-only-blocked-mapping","custody-only-partial-refund"])("settles exact historical custody with no new provider work (%s)", async (mode) => {
+  async function fullPublicationFixture(mode: string) {
     const db = await createInventoryCutoverTestDatabase(databaseUrl, disposable, cutoverCompositionBaseSql);
     const real = db.pool;
     try {
@@ -521,6 +532,26 @@ await real.query(migration);
         await projectionTx.query("UPDATE wms.outbound_shipments SET status='shipped' WHERE id=90");
         await check();
       }finally{await projectionTx.query("ROLLBACK");projectionTx.release();}
+      if (mode==="custody-only-sibling-correction") {
+        await siblingCorrectionWait(real);
+        const fullTool=createHistoricalDispatchTool(real);
+        const durable=async()=>Promise.all(["inventory.inventory_publication_outbox","inventory.publication_selection_work","oms.order_item_costs",
+          "wms.carrier_dispatch_commands","wms.pick_corrections","wms.pick_correction_events","wms.order_items","wms.physical_shipment_items"].map(async(table)=>
+          (await real.query(`SELECT to_jsonb(row) value FROM ${table} row ORDER BY to_jsonb(row)::text`)).rows));
+        const before=await durable();
+        const reviewed=await fullTool.run({...flags,custodyOnly:true});
+        if(!("reviewHash" in reviewed))throw new Error("Expected custody-only sibling preview");
+        expect(await durable()).toEqual(before);
+        const apply=()=>fullTool.run({...flags,custodyOnly:true,mode:"execute",reviewHash:reviewed.reviewHash});
+        const receipt=await apply();
+        expect(receipt).toMatchObject({plan:{quantity:"5",physicalOnHandDelta:"0",reservedQuantityDelta:"0"}});
+        expect(await durable()).toEqual(before);
+        expect(await apply()).toEqual(receipt);
+        expect(await durable()).toEqual(before);
+        expect((await real.query("SELECT variant_qty,reserved_qty,picked_qty FROM inventory.inventory_levels WHERE id=60")).rows)
+          .toEqual([{variant_qty:10,reserved_qty:4,picked_qty:3}]);
+        return;
+      }
       if (mode==="custody-only-partial-refund") {
         await real.query(historicalReturnEvidenceSql);
         await real.query(historicalRefundAttributionSql);
@@ -639,7 +670,9 @@ await real.query(migration);
         .toEqual([{variant_qty:10,reserved_qty:4,picked_qty:3}]);
       expect((await real.query("SELECT status FROM wms.carrier_dispatch_commands WHERE id=1200")).rows).toEqual([{status:"review_required"}]);
     } finally { await db.close(); }
-  },60_000);
+  }
+  it.each(["strict","custody-only-stale-desired","custody-only-blocked-mapping","custody-only-partial-refund"])("settles exact historical custody with no new provider work (%s)", fullPublicationFixture,60_000);
+  it("settles sibling historical custody through the real publication fence without changing correction or carrier command",()=>fullPublicationFixture("custody-only-sibling-correction"),60_000);
   it("repairs the retained split root by exact provider identity, never the first physical row or prior child receipts", async () => {
     await partitionFixture();
     const before = await snapshot();
@@ -1128,6 +1161,48 @@ await real.query(migration);
       return {};
     })).rejects.toMatchObject({code:"25006"});
     expect(await snapshot()).toEqual(before); expect(hook).not.toHaveBeenCalled();
+  });
+  it("custody-only previews a confirmed whole source independently of a different open corrective pick without changing that correction or command", async () => {
+    await allocation();
+    await siblingCorrectionWait();
+    const before = await snapshot();
+    const correction = async () => (await pool.query("SELECT to_jsonb(c) AS row FROM wms.pick_corrections c")).rows;
+    const command = async () => (await pool.query("SELECT to_jsonb(c) AS row FROM wms.carrier_dispatch_commands c")).rows;
+    const beforeCorrection = await correction(), beforeCommand = await command();
+    await expect(preview()).rejects.toMatchObject({code:"WMS_DISPATCH_CARRIER_PROOF_REQUIRED"});
+    await expect(normalDispatch()).rejects.toMatchObject({code:"WMS_DISPATCH_CARRIER_PROOF_REQUIRED"});
+    const reviewed = await tool().run({...flags,custodyOnly:true});
+    if(!("reviewHash" in reviewed)) throw new Error("Expected reviewed source");
+    expect(reviewed.plan).toMatchObject({quantity:"5",physicalOnHandDelta:"0",reservedQuantityDelta:"0",createsPick:false,createsCogs:false});
+    expect(reviewed).toMatchObject({reviewedSiblingCorrectionWait:{policy:"historical_custody_sibling_correction_wait_v1",eventHash:"e".repeat(64),matchId:"1300",sibling:{order_item_id:72,physical_item_id:"702",revision:1}}});
+    expect(await snapshot()).toEqual(before);
+    expect(await correction()).toEqual(beforeCorrection); expect(await command()).toEqual(beforeCommand);
+    expect(hook).not.toHaveBeenCalled();
+  });
+  it.each([
+    ["resolved correction","UPDATE wms.pick_corrections SET state='resolved'","WMS_DISPATCH_CARRIER_PROOF_REQUIRED"],
+    ["different correction package","INSERT INTO wms.physical_shipments VALUES(710,'shipped','shipstation','12346','TRACK2'); UPDATE wms.pick_corrections SET physical_shipment_id=710","WMS_DISPATCH_SIBLING_CORRECTION_PROOF_REQUIRED"],
+    ["different same-package order","INSERT INTO wms.orders(id,warehouse_id) VALUES(75,1); UPDATE wms.order_items SET order_id=75 WHERE id=72","WMS_DISPATCH_SIBLING_CORRECTION_PROOF_REQUIRED"],
+    ["adjusted sibling","INSERT INTO wms.physical_shipment_item_quantity_adjustments VALUES(1,702)","WMS_DISPATCH_CARRIER_PROOF_REQUIRED"],
+    ["ambiguous package","INSERT INTO wms.physical_shipments VALUES(710,'shipped','shipstation','12345','TRACK1')","WMS_DISPATCH_CARRIER_PROOF_REQUIRED"],
+    ["multiple other corrections","INSERT INTO wms.order_items(id,order_id,product_id,quantity,picked_quantity,fulfilled_quantity) VALUES(73,70,105,1,0,1); INSERT INTO wms.physical_shipment_items(id,physical_shipment_id,wms_order_item_id,product_variant_id,quantity_shipped) VALUES(703,700,73,105,1); INSERT INTO wms.pick_corrections(order_item_id,physical_shipment_id,declared_quantity,state,created_at,updated_at) VALUES(73,700,1,'confirmation_required',NOW(),NOW())","WMS_DISPATCH_SIBLING_CORRECTION_PROOF_REQUIRED"],
+    ["leased retry","UPDATE wms.carrier_dispatch_commands SET lease_owner='worker',lease_expires_at=NOW()+interval '1 minute'","WMS_DISPATCH_CARRIER_PROOF_REQUIRED"],
+    ["noncorrection retry","UPDATE wms.carrier_dispatch_commands SET last_error_code='TRANSPORT_ERROR'","WMS_DISPATCH_CARRIER_PROOF_REQUIRED"],
+    ["missing event hash","UPDATE wms.carrier_tracking_events SET event_hash=NULL","WMS_DISPATCH_CARRIER_PROOF_REQUIRED"],
+    ["target correction","INSERT INTO wms.pick_corrections(order_item_id,physical_shipment_id,declared_quantity,state,created_at,updated_at) VALUES(71,700,5,'confirmation_required',NOW(),NOW())","PICK_CORRECTION_REQUIRED"],
+  ])("custody-only refuses sibling wait lacking exact evidence (%s)",async (_name,sql,code)=>{
+    await allocation();await siblingCorrectionWait();await pool.query(sql);
+    const before=await snapshot();await expect(tool().run({...flags,custodyOnly:true})).rejects.toMatchObject({code});
+    expect(await snapshot()).toEqual(before);expect(hook).not.toHaveBeenCalled();
+  });
+  it("binds the other correction revision in the reviewed hash and rolls back changes",async()=>{
+    await allocation(); await siblingCorrectionWait();
+    const reviewed=await tool().run({...flags,custodyOnly:true});
+    if(!("reviewHash" in reviewed))throw new Error("Expected reviewed source");
+    await pool.query("UPDATE wms.pick_corrections SET revision=revision+1");
+    const before=await snapshot();
+    await expect(tool().run({...flags,custodyOnly:true,mode:"execute",reviewHash:reviewed.reviewHash})).rejects.toMatchObject({code:"CLAIM_DISPATCH_REVIEW_CHANGED"});
+    expect(await snapshot()).toEqual(before);expect(hook).not.toHaveBeenCalled();
   });
   it("historical review does not settle a currently processing carrier command", async () => {
     await allocation();

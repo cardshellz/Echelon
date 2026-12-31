@@ -683,6 +683,29 @@
       "configuration": "verification/carrier-correction-wait/never-resume.cfg",
       "expected": "violation",
       "invariant": "NoLostEligibleWork"
+    },
+    {
+      "model": "verification/historical-sibling-custody/HistoricalSiblingCustody.tla",
+      "configuration": "verification/historical-sibling-custody/HistoricalSiblingCustody.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/historical-sibling-custody/HistoricalSiblingCustody.tla",
+      "configuration": "verification/historical-sibling-custody/ignore-target-correction.cfg",
+      "expected": "violation",
+      "invariant": "NoUnreviewedSettlement"
+    },
+    {
+      "model": "verification/historical-sibling-custody/HistoricalSiblingCustody.tla",
+      "configuration": "verification/historical-sibling-custody/ignore-revision.cfg",
+      "expected": "violation",
+      "invariant": "NoUnreviewedSettlement"
+    },
+    {
+      "model": "verification/historical-sibling-custody/HistoricalSiblingCustody.tla",
+      "configuration": "verification/historical-sibling-custody/mutate-other-owner.cfg",
+      "expected": "violation",
+      "invariant": "NoOtherOwnerChanges"
     }
   ]
 }

@@ -180,22 +180,32 @@ export function createHistoricalDispatchProof(owner: WmsCanonicalClaimDispatchSo
 
 export function createHistoricalDispatchTool(pool: Pick<Pool, "connect">,
   beforeCommit: CanonicalClaimDispatchBeforeCommit = publishReviewedHistoricalDispatchInsideTransaction) {
-  const owner = new WmsCanonicalClaimDispatchSourceOwner(true);
-  const resolver = new PostgresCanonicalClaimDispatchSourceCommandResolver(owner);
-  const inventory = new PostgresCanonicalClaimInventoryRepository();
-  const repository = new PostgresCanonicalClaimDispatchRepository(pool, owner, inventory, beforeCommit, () => new Date());
   return {
     async run(flags: Flags) {
       if (!flags.sourceItemId) {
         if (flags.mode === "execute") fail("INVALID_ARGUMENT", "Bulk execute is forbidden");
         return readDiscovery(pool, flags.limit);
       }
+      const owner = new WmsCanonicalClaimDispatchSourceOwner(true, flags.custodyOnly === true);
+      const resolver = new PostgresCanonicalClaimDispatchSourceCommandResolver(owner);
+      const inventory = new PostgresCanonicalClaimInventoryRepository();
+      const repository = new PostgresCanonicalClaimDispatchRepository(pool, owner, inventory, beforeCommit, () => new Date());
       const publicationPolicy = flags.custodyOnly ? "prove_no_exposure_change" as const : undefined;
-      const proof = createHistoricalDispatchProof(owner, inventory, flags.custodyOnly === true);
+      const reviewProof = createHistoricalDispatchProof(owner, inventory, flags.custodyOnly === true);
+      let reviewedSiblingWait: unknown;
+      const proof: ReviewedCanonicalDispatchProof = async (client, plan, locked) => {
+        const result = await reviewProof(client, plan, locked);
+        if (!locked && result && typeof result === "object" && "wmsProof" in result) {
+          const wms = result.wmsProof;
+          if (wms && typeof wms === "object" && "siblingCorrectionEvidence" in wms)
+            reviewedSiblingWait = wms.siblingCorrectionEvidence;
+        }
+        return result;
+      };
       if (flags.mode === "dry-run") {
         const preview = await repository.previewPrepared(async (client) =>
           resolver.preview(client, await readSourceRequest(client, flags)), proof, publicationPolicy);
-        return { ...preview, publicationEffect: flags.custodyOnly ? {
+        return { ...preview, ...(reviewedSiblingWait ? { reviewedSiblingCorrectionWait: reviewedSiblingWait } : {}), publicationEffect: flags.custodyOnly ? {
           mode: "prove_no_exposure_change_on_apply",
           physicalOnHandDelta: "0", reservedQuantityDelta: "0",
           synchronousProviderCall: false, mayEnqueueProviderWork: false,
