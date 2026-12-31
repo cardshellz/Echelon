@@ -585,6 +585,66 @@
             }
           ],
           "remainingProof": "Review connected found-stock evidence, authorization and actual persisted adjustment, receipt and history without forced corrections."
+        },
+        {
+          "invariant": "A designated replenishment feeder is a guarded warehouse-owned configuration; a competing stale normal replenishment plan may not admit a different source, and active task/claim work or a frozen pick bin prevents configuration changes. Pallet drops retain their independent source authority.",
+          "evidence": [
+            {
+              "kind": "bounded_model",
+              "file": "verification/designated-replenishment-feeder/DesignatedReplenishmentFeeder.tla",
+              "configuration": "verification/designated-replenishment-feeder/DesignatedReplenishmentFeeder.cfg",
+              "caseName": "ValidFeeder"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/designated-replenishment-feeder/DesignatedReplenishmentFeeder.tla",
+              "configuration": "verification/designated-replenishment-feeder/DesignatedReplenishmentFeeder.cfg",
+              "caseName": "NoWrongSource"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/designated-replenishment-feeder/DesignatedReplenishmentFeeder.tla",
+              "configuration": "verification/designated-replenishment-feeder/DesignatedReplenishmentFeeder.cfg",
+              "caseName": "NoChangeWithActiveWork"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/designated-replenishment-feeder/DesignatedReplenishmentFeeder.tla",
+              "configuration": "verification/designated-replenishment-feeder/DesignatedReplenishmentFeeder.cfg",
+              "caseName": "NoChangeWhileFrozen"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/warehouse/__tests__/integration/designated-replenishment-feeder.integration.test.ts",
+              "caseName": "serializes a stale replenishment planner behind a feeder edit"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/warehouse/__tests__/integration/designated-replenishment-feeder.integration.test.ts",
+              "caseName": "serializes a feeder edit behind an already-admitted task without overwriting it"
+            },
+            {
+              "kind": "unit",
+              "file": "server/modules/warehouse/__tests__/unit/designated-replenishment-feeder.routes.test.ts",
+              "caseName": "uses signed-in edit owner and expected old value, not generic metadata"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/warehouse/__tests__/integration/designated-replenishment-feeder.integration.test.ts",
+              "caseName": "fails bounded DDL behind a live writer and rolls back the additive guard"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/canonical-pick-case-break.integration.test.ts",
+              "caseName": "rejects an omitted source when the configured feeder has no stock"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/canonical-pick-case-break.integration.test.ts",
+              "caseName": "uses current configured source when the request omitted it"
+            }
+          ],
+          "remainingProof": "Verify one actual same-warehouse configured reserve/pick pair after normal operator approval, a natural replenishment transfer and exact pick receipt under its designated source, and independently confirm no unrelated availability/cost changes. Bounded model and synthetic database fixtures do not establish production acceptance."
         }
       ]
     },

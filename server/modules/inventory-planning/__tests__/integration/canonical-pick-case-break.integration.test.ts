@@ -33,7 +33,7 @@ suite.sequential("canonical picker case conversions with active quantity authori
   let owner: PostgresInventoryAvailabilityClaimRepository;
   let claimId: string;
   let packagingPathId: number;
-  beforeEach(async () => {
+  beforeEach(async ({ task }) => {
     context = await createQuantityLedgerTestContext(url, disposable);
     await prepareQuantityLotCreationMetadata(context.pool);
     // The admission fixture's SQL-only dispatch tables have no posting columns.
@@ -61,6 +61,14 @@ suite.sequential("canonical picker case conversions with active quantity authori
         VALUES(5,200,102,2,0,0,0,0,'active','2026-09-29',4000,4000,0,0,4000,0,'purchase_order',0);
       INSERT INTO inventory.warehouse_settings(id,warehouse_id,warehouse_code,replen_mode,inline_replen_max_units)
         VALUES(1,1,'MAIN','inline',50);`);
+    // Model a request that omitted the feeder without bypassing the fixture's
+    // actual cutover configuration freeze. The feeder must be established
+    // before canonical activation, never changed around active claim work.
+    if (task.name === "rejects an omitted source when the configured feeder has no stock") {
+      await context.pool.query("INSERT INTO warehouse.warehouse_locations(id,warehouse_id,code) VALUES(300,1,'OTHER-RESERVE') ON CONFLICT (id) DO NOTHING; UPDATE warehouse.warehouse_locations SET parent_location_id=300 WHERE id=100");
+    } else if (task.name === "uses current configured source when the request omitted it") {
+      await context.pool.query("UPDATE warehouse.warehouse_locations SET parent_location_id=200 WHERE id=100");
+    }
     await seedRepackagingConfiguration();
     await context.open();
     await context.pool.query(`INSERT INTO wms.orders(id,order_number,warehouse_id,warehouse_status,on_hold) VALUES(2,'#CASE-PICK',1,'ready',0);
@@ -154,6 +162,15 @@ suite.sequential("canonical picker case conversions with active quantity authori
     const committed = await evidence();
     await owner.pickClaimLine(exact);
     expect(await evidence()).toEqual(committed);
+  });
+
+  it("rejects an omitted source when the configured feeder has no stock", async () => {
+    const before=await evidence();
+    await expect(owner.pickClaimLine(command())).rejects.toMatchObject({code:"CLAIM_PICK_REPLEN_SOURCE_CHANGED"});
+    expect(await evidence()).toEqual(before);
+  });
+  it("uses current configured source when the request omitted it", async () => {
+    await expect(owner.pickClaimLine(command())).resolves.toMatchObject({outcome:"picked",quantity:"2"});
   });
 
   it("keeps exact case ownership while binding a changed price after the claim", async () => {

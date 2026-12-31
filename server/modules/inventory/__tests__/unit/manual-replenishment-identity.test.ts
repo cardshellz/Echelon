@@ -3,7 +3,7 @@ import { manualReplenishmentIdentityRejection } from "../../application/create-m
 
 const variant = { isActive: true };
 const location = (id: number, overrides: Partial<{
-  warehouseId: number | null; isActive: number; isPickable: number; cycleCountFreezeId: number | null;
+  warehouseId: number | null; isActive: number; isPickable: number; cycleCountFreezeId: number | null; parentLocationId: number | null;
 }> = {}) => ({ id, warehouseId: 1, isActive: 1, isPickable: 1, cycleCountFreezeId: null, ...overrides });
 
 function check(overrides: Partial<Parameters<typeof manualReplenishmentIdentityRejection>[0]> = {}) {
@@ -18,6 +18,13 @@ function check(overrides: Partial<Parameters<typeof manualReplenishmentIdentityR
 }
 
 describe("manualReplenishmentIdentityRejection", () => {
+  it.each(["case_break","full_case"] as const)("requires the configured feeder for %s", method => {
+    expect(check({ replenMethod: method, to: location(20,{parentLocationId:11}) })?.code).toBe("MANUAL_REPLEN_DESIGNATED_FEEDER_MISMATCH");
+    expect(check({ replenMethod: method, to: location(20,{parentLocationId:10}) })).toBeNull();
+  });
+  it("keeps pallet-drop source selection independent", () => {
+    expect(check({ replenMethod: "pallet_drop", to: location(20,{parentLocationId:11}) })).toBeNull();
+  });
   it("accepts a case break between two locations", () => {
     expect(check()).toBeNull();
   });

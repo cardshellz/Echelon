@@ -39,6 +39,7 @@ interface WarehouseLocation {
   binType: string;
   isPickable: number;
   parentLocationId: number | null;
+  cycleCountFreezeId?: number | null;
   capacityCubicMm: number | null;
   maxWeightG: number | null;
   widthMm: number | null;
@@ -131,6 +132,8 @@ export default function WarehouseLocations() {
   const [isCreateZoneOpen, setIsCreateZoneOpen] = useState(false);
   const [isImportOpen, setIsImportOpen] = useState(false);
   const [editingLocation, setEditingLocation] = useState<WarehouseLocation | null>(null);
+  const [feederLocation, setFeederLocation] = useState<WarehouseLocation | null>(null);
+  const [selectedFeeder, setSelectedFeeder] = useState<string>("none");
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [csvData, setCsvData] = useState("");
   const [importWarehouseId, setImportWarehouseId] = useState<string>("");
@@ -168,6 +171,48 @@ export default function WarehouseLocations() {
     queryKey: ["/api/warehouse/locations"],
     enabled: canView,
   });
+
+  const eligibleFeeders = useMemo(() => feederLocation && isValidPickFace(feederLocation) && feederLocation.isActive === 1 && feederLocation.cycleCountFreezeId == null ? locations.filter(location =>
+    location.id !== feederLocation.id && location.warehouseId === feederLocation.warehouseId &&
+    location.warehouseId != null && location.isActive === 1 && location.locationType === "reserve" &&
+    location.isPickable === 0 && location.parentLocationId == null && location.cycleCountFreezeId == null
+  ) : [], [feederLocation, locations]);
+
+  const setFeederMutation = useMutation({
+    mutationFn: async (input: { id: number; expectedParentLocationId: number | null; parentLocationId: number | null }) => {
+      const res = await fetch(`/api/warehouse/locations/${input.id}/replenishment-feeder`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ expectedParentLocationId: input.expectedParentLocationId, parentLocationId: input.parentLocationId }),
+      });
+      if (!res.ok) throw await readApiMutationError(res, "Failed to update designated replenishment feeder");
+      return res.json() as Promise<WarehouseLocation>;
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/warehouse/locations"] });
+      setFeederLocation(null);
+      toast({ title: "Designated replenishment feeder saved" });
+    },
+    onError: (error: ApiMutationError) => {
+      queryClient.invalidateQueries({ queryKey: ["/api/warehouse/locations"] });
+      toast({ title: "Feeder not changed", description: error.message, variant: "destructive" });
+    },
+  });
+
+  const renderFeeder = (location: WarehouseLocation, mobile = false) => {
+    if (location.locationType !== "pick" && location.parentLocationId == null) return null;
+    const source = locations.find(row => row.id === location.parentLocationId);
+    const label = location.parentLocationId == null ? "Not designated" : source?.code ?? `Bin #${location.parentLocationId}`;
+    const mayEdit = canEdit && location.cycleCountFreezeId == null &&
+      (location.parentLocationId != null || (isValidPickFace(location) && location.isActive === 1));
+    return mayEdit ? (
+      <Button variant="link" size="sm" className="h-auto p-0 text-xs"
+        data-testid={`btn-feeder-${mobile ? "mobile-" : ""}${location.id}`}
+        onClick={() => { setFeederLocation(location); setSelectedFeeder(location.parentLocationId == null ? "none" : String(location.parentLocationId)); }}>
+        Feeder: {label}
+      </Button>
+    ) : <div className="text-xs text-muted-foreground">Feeder: {label}</div>;
+  };
 
   const { data: zones = [], isLoading: zonesLoading } = useQuery<WarehouseZone[]>({
     queryKey: ["/api/warehouse/zones"],
@@ -744,6 +789,7 @@ export default function WarehouseLocations() {
                         <div className="space-y-1">
                           <div className="font-mono font-medium text-sm">{loc.code}</div>
                           <LocationStatusBadges location={loc} />
+                            {renderFeeder(loc, true)}
                           {loc.zone && <Badge variant="secondary" className="text-xs">{loc.zone}</Badge>}
                           <div className="text-xs text-muted-foreground">
                             {loc.name && <div>{loc.name}</div>}
@@ -841,6 +887,7 @@ export default function WarehouseLocations() {
                       <TableCell>{loc.bin || '-'}</TableCell>
                       <TableCell>
                         <LocationStatusBadges location={loc} />
+                          {renderFeeder(loc)}
                       </TableCell>
                       {canEdit && (
                         <TableCell>
@@ -944,6 +991,53 @@ export default function WarehouseLocations() {
           </div>
         </TabsContent>
       </Tabs>
+
+      {/* Separate owner command; generic metadata edits cannot change the feeder. */}
+      <Dialog open={!!feederLocation} onOpenChange={(open) => { if (!open && !setFeederMutation.isPending) setFeederLocation(null); }}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Designated replenishment feeder</DialogTitle>
+          </DialogHeader>
+          {feederLocation && (
+            <div className="space-y-4">
+              <div className="text-sm">Pick bin: <strong className="font-mono">{feederLocation.code}</strong></div>
+              <p className="text-sm text-muted-foreground">
+                Case-break and full-case replenishment must use this reserve bin. If it cannot supply the required stock, replenishment waits instead of choosing a different bin. Pallet drops are unchanged.
+              </p>
+              <Label htmlFor="designated-feeder">Reserve feeder</Label>
+              <Select value={selectedFeeder} onValueChange={setSelectedFeeder}>
+                <SelectTrigger id="designated-feeder" data-testid="select-designated-feeder">
+                  <SelectValue placeholder="Select a reserve bin" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="none">Not designated — use normal source selection</SelectItem>
+                  {feederLocation.parentLocationId != null && !eligibleFeeders.some(row => row.id === feederLocation.parentLocationId) && (
+                    <SelectItem value={String(feederLocation.parentLocationId)} disabled>Current feeder (unavailable)</SelectItem>
+                  )}
+                  {eligibleFeeders.map(row => (
+                    <SelectItem key={row.id} value={String(row.id)}>{row.code}{row.name ? ` — ${row.name}` : ""}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-muted-foreground">Only active, unfrozen reserve bins in the same warehouse are listed. Existing open replenishment work must be resolved before changing the feeder.</p>
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" disabled={setFeederMutation.isPending} onClick={() => setFeederLocation(null)}>Cancel</Button>
+            <Button data-testid="btn-save-designated-feeder"
+              disabled={!canEdit || !feederLocation || setFeederMutation.isPending ||
+                selectedFeeder === (feederLocation.parentLocationId == null ? "none" : String(feederLocation.parentLocationId)) ||
+                (selectedFeeder !== "none" && !eligibleFeeders.some(row => String(row.id) === selectedFeeder))}
+              onClick={() => feederLocation && setFeederMutation.mutate({
+                id: feederLocation.id,
+                expectedParentLocationId: feederLocation.parentLocationId,
+                parentLocationId: selectedFeeder === "none" ? null : Number(selectedFeeder),
+              })}>
+              {setFeederMutation.isPending ? "Saving…" : "Save feeder"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* Create Location Dialog */}
       <Dialog open={isCreateLocationOpen} onOpenChange={setIsCreateLocationOpen}>

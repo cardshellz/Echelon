@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "migration": "900000100000023050001_designated_replenishment_feeder_guard.sql",
+  "generation": 100,
+  "pr": 2305,
+  "ordinal": 1,
+  "after": ["900000099000022980001_historical_shipment_projection_receipts.sql"]
+}

@@ -770,6 +770,35 @@
       "configuration": "verification/saved-label-history-wait/ignore-lease.cfg",
       "expected": "violation",
       "invariant": "NoLostEligibleWork"
+    },
+    {
+      "model": "verification/designated-replenishment-feeder/DesignatedReplenishmentFeeder.tla",
+      "configuration": "verification/designated-replenishment-feeder/DesignatedReplenishmentFeeder.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/designated-replenishment-feeder/DesignatedReplenishmentFeeder.tla",
+      "configuration": "verification/designated-replenishment-feeder/ignore-feeder.cfg",
+      "expected": "violation",
+      "invariant": "NoWrongSource"
+    },
+    {
+      "model": "verification/designated-replenishment-feeder/DesignatedReplenishmentFeeder.tla",
+      "configuration": "verification/designated-replenishment-feeder/edit-active.cfg",
+      "expected": "violation",
+      "invariant": "NoChangeWithActiveWork"
+    },
+    {
+      "model": "verification/designated-replenishment-feeder/DesignatedReplenishmentFeeder.tla",
+      "configuration": "verification/designated-replenishment-feeder/invalid-feeder.cfg",
+      "expected": "violation",
+      "invariant": "ValidFeeder"
+    },
+    {
+      "model": "verification/designated-replenishment-feeder/DesignatedReplenishmentFeeder.tla",
+      "configuration": "verification/designated-replenishment-feeder/edit-frozen.cfg",
+      "expected": "violation",
+      "invariant": "NoChangeWhileFrozen"
     }
   ]
 }

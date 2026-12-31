@@ -63,6 +63,7 @@ export const POSTGRES_TEST_FILES: readonly string[] = Object.freeze([
   "server/modules/procurement/__tests__/integration/supplier-evidence-import.integration.test.ts",
   "server/modules/procurement/__tests__/integration/purchase-rfq-requests.integration.test.ts",
   "server/modules/warehouse/__tests__/integration/warehouse-settings-ownership.integration.test.ts",
+  "server/modules/warehouse/__tests__/integration/designated-replenishment-feeder.integration.test.ts",
   "server/modules/channels/__tests__/integration/channel-stock-selection.integration.test.ts",
   "server/modules/dropship/__tests__/integration/dropship-stock-publication-selection.integration.test.ts",
   "server/modules/inventory-planning/__tests__/integration/publication-selection-work.integration.test.ts",

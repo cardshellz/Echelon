@@ -654,11 +654,16 @@ export async function executeLockedPackageOperation(
   relocatedTarget?: { warehouseId: number; outputLocationId: number },
 ): Promise<CanonicalAvailabilityClaimOperationExecutionResult> {
   const operation = await lockPackageOperation(client, claim.id, command.operationKey, relocatedTarget);
-  if (preferredSourceLocationId != null && operation.outputLocationId != null) {
+  if (operation.outputLocationId != null) {
     const destination = rows(await client.query(`SELECT parent_location_id FROM warehouse.warehouse_locations WHERE id=$1 FOR SHARE`, [operation.outputLocationId]))[0];
-    if (destination?.parent_location_id != null && Number(destination.parent_location_id) !== preferredSourceLocationId) {
+    const designated = destination?.parent_location_id == null ? undefined : Number(destination.parent_location_id);
+    if (designated != null && preferredSourceLocationId != null && designated !== preferredSourceLocationId) {
       throw new InventoryAvailabilityClaimRepositoryError("CLAIM_PICK_REPLEN_SOURCE_CHANGED", "The designated replenishment bin changed. Refresh the order before picking.", {claimId:claim.id.toString(), operationKey:operation.operationKey, expectedLocationId:preferredSourceLocationId});
     }
+    // Never rely on a caller's earlier read (including absence of a feeder).
+    // Pin the current designated source before materializing a package operation.
+    // Unconfigured locations preserve the existing optional preferred source.
+    preferredSourceLocationId = designated ?? preferredSourceLocationId;
   }
   const plannedOperation = assertOperationMatchesPlan(claim, operation, relocatedTarget != null);
   let resources = await loadOperationExecutionResources(client, claim.id, operation, plannedOperation);

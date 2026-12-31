@@ -5,6 +5,7 @@ const PROTECTED_METADATA_PATCH_FIELDS = new Set([
   "id",
   "code",
   "cycleCountFreezeId",
+  "parentLocationId",
   "createdAt",
   "updatedAt",
 ]);

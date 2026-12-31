@@ -1,6 +1,6 @@
 import type { Express, Response } from "express";
 import { parseWarehouseSettingsCreation, parseWarehouseSettingsId, parseWarehouseSettingsWrite, WarehouseSettingsWriteError } from "../../domain/warehouse-settings-write";
-import { parseWarehouseLocationId, parseWarehouseLocationPatch, WarehouseLocationWriteError } from "../../domain/warehouse-location-write";
+import { parseWarehouseLocationId, parseWarehouseLocationPatch, parseWarehouseReplenishmentFeederWrite, warehouseReplenishmentFeederConflict, WarehouseLocationWriteError } from "../../domain/warehouse-location-write";
 import { assertPickFaceAssignmentEligible } from "../../domain/location-integrity";
 import { registerWarehouseInventorySourceRoutes } from "../warehouse-inventory-source.routes";
 import { z } from "zod";
@@ -37,6 +37,7 @@ function sendWarehouseSettingsWriteError(res: Response, error: unknown): boolean
 }
 
 function sendWarehouseLocationWriteError(res: Response, error: unknown): boolean {
+  error = error instanceof WarehouseLocationWriteError ? error : warehouseReplenishmentFeederConflict(error);
   if (!(error instanceof WarehouseLocationWriteError)) return false;
   logger.warn("warehouse_location_write_rejected", { event: "warehouse_location_write_rejected", code: error.code, context: error.context });
   res.status(error.statusCode).json({ error: error.message, details: { code: error.code, context: error.context } });
@@ -568,6 +569,7 @@ export function registerWarehouseRoutes(app: Express) {
       const location = await storage.createWarehouseLocation(req.body);
       res.status(201).json(location);
     } catch (error: any) {
+      if (sendWarehouseLocationWriteError(res, error)) return;
       logger.error("warehouse.routes", { message: "Error creating warehouse location:", error: error });
       res.status(400).json({ error: error.message || "Failed to create location" });
     }
@@ -589,6 +591,29 @@ export function registerWarehouseRoutes(app: Express) {
     }
   });
 
+  app.put("/api/warehouse/locations/:id/replenishment-feeder", requirePermission("inventory", "edit"), async (req, res) => {
+    try {
+      const id = parseWarehouseLocationId(req.params.id);
+      const command = parseWarehouseReplenishmentFeederWrite(req.body);
+      const actor = req.session?.user?.id;
+      if (!actor) return res.status(401).json({ error: "A signed-in operator is required." });
+      const location = await storage.setWarehouseReplenishmentFeeder(id, command, actor);
+      if (!location) return res.status(404).json({ error: "Location not found" });
+      logger.info("warehouse.replenishment_feeder.updated", { destinationId: id, actor, warehouseId: location.warehouseId,
+        previousFeederId: command.expectedParentLocationId, feederId: location.parentLocationId });
+      return res.json(location);
+    } catch (error) {
+      if (sendWarehouseLocationWriteError(res, error)) return;
+      const code = (error as {code?:string;cause?:{code?:string}})?.cause?.code ?? (error as {code?:string})?.code;
+      if (code === "55P03" || code === "57014") return res.status(409).json({
+        error: "The pick or reserve bin is busy. Retry after its current warehouse work completes.",
+        details: { code: "WAREHOUSE_REPLEN_FEEDER_BUSY" },
+      });
+      logger.error("warehouse.replenishment_feeder.failed", { destinationId: req.params.id, error });
+      return res.status(500).json({ error: "Failed to update the designated replenishment feeder." });
+    }
+  });
+
   app.delete("/api/warehouse/locations/:id", requirePermission("inventory", "edit"), async (req, res) => {
     try {
       const id = parseInt(req.params.id);
@@ -598,6 +623,7 @@ export function registerWarehouseRoutes(app: Express) {
       }
       res.json({ success: true });
     } catch (error: any) {
+      if (sendWarehouseLocationWriteError(res, error)) return;
       logger.error("warehouse.routes", { message: "Error deleting warehouse location:", error: error });
       if (error.code === "23503") {
         return res.status(409).json({
