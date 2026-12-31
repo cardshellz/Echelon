@@ -1,5 +1,6 @@
-import { pgTable, text, varchar, integer, timestamp, jsonb, bigint, boolean, numeric, uniqueIndex, pgSchema, uuid, type AnyPgColumn } from "drizzle-orm/pg-core";
+import { pgTable, text, varchar, integer, timestamp, jsonb, bigint, boolean, numeric, uniqueIndex, pgSchema, uuid, check, type AnyPgColumn } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
+import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { products, productVariants } from "./catalog.schema";
 import { warehouses, warehouseLocations } from "./warehouse.schema";
@@ -522,6 +523,24 @@ export const outboundShipments = wmsSchema.table("outbound_shipments", {
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 });
 
+/** One exact reviewed historical WMS compatibility projection. The immutable
+ * receipt is distinct from a physical dispatch, inventory receipt or provider work. */
+export const historicalShipmentProjectionReceipts = wmsSchema.table("historical_shipment_projection_receipts", {
+  shipmentId: integer("shipment_id").primaryKey(),
+  physicalShipmentId: bigint("physical_shipment_id", {mode:"number"}).notNull().unique(),
+  labelId: bigint("label_id", {mode:"number"}).notNull().unique(),
+  carrierCommandId: bigint("carrier_command_id", {mode:"number"}).notNull().unique(),
+  reviewHash: varchar("review_hash", {length:64}).notNull(),
+  evidence: jsonb("evidence").notNull(),
+  committedAt: timestamp("committed_at", {withTimezone:true}).notNull(),
+}, (table)=>[
+  check("historical_shipment_projection_receipts_shipment_id_check",sql`${table.shipmentId}>0`),
+  check("historical_shipment_projection_receipts_physical_shipment_id_check",sql`${table.physicalShipmentId}>0`),
+  check("historical_shipment_projection_receipts_label_id_check",sql`${table.labelId}>0`),
+  check("historical_shipment_projection_receipts_carrier_command_id_check",sql`${table.carrierCommandId}>0`),
+  check("historical_shipment_projection_receipts_review_hash_check",sql`${table.reviewHash} ~ '^[a-f0-9]{64}$'`),
+  check("historical_shipment_projection_receipts_evidence_check",sql`jsonb_typeof(${table.evidence})='object'`),
+]);
 export const insertOutboundShipmentSchema = createInsertSchema(outboundShipments).omit({
   id: true,
   createdAt: true,

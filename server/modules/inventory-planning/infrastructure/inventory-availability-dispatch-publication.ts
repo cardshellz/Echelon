@@ -34,6 +34,7 @@ export async function prepareHistoricalCustodyPublicationFence(
   client: InventoryAvailabilityTransactionQueryClient,
   productVariantId: number,
   sourceShipmentItemId?: number,
+  operation: "picked_custody" | "shipment_projection" = "picked_custody",
 ): Promise<() => Promise<void>> {
   const variants = await client.query("SELECT product_id FROM catalog.product_variants WHERE id=$1", [productVariantId]);
   const productId: unknown = variants.rows[0]?.product_id;
@@ -107,7 +108,7 @@ export async function prepareHistoricalCustodyPublicationFence(
       throw new InventoryShipmentRuntimeError("HISTORICAL_DISPATCH_EXPOSURE_CHANGED",
         "Historical custody is not publication-neutral; the complete transaction must roll back.");
     }
-    logger.info("historical_dispatch_custody_publication_unchanged", {
+    logger.info(operation === "shipment_projection" ? "historical_shipment_projection_publication_unchanged" : "historical_dispatch_custody_publication_unchanged", {
       productId, productVariantId, sourceShipmentItemId: sourceShipmentItemId ?? null,
       plannedRows: after.rowCount, blockedTargets: after.blockedCount,
       projectionHash: createHash("sha256").update(after.projection).digest("hex"),

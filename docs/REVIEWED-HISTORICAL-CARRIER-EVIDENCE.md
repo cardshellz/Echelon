@@ -59,3 +59,39 @@ partition proof do not gain this admission. The existing shipped-header,
 whole-source, terminal commerce, inventory lineage and publication-neutral
 checks still apply. A queued historical header remains ineligible until a
 separate WMS-owner projection proves the whole package.
+
+## Reviewed WMS historical queued-header projection
+
+Use this separate one-header maintenance entry point only after reviewed
+carrier evidence has been captured as a non-leasable command:
+
+    npx tsx scripts/review-historical-shipment-projection.ts --dry-run --shipment-id=N --label-id=N --actor=warehouse-audit --reason="Historical shipment header projection"
+
+The database-enforced read-only review proves a terminal WMS order and exact
+OMS order/lines; one exclusive, active outbound label and one shipped physical
+package; complete, distinct, unadjusted customer source and physical item
+membership; current allocation plus the reviewed carrier event; compatible
+header metadata; and no active shipment request, conflicting source, recovery,
+replacement, label void or channel push work. It does not admit split/combined
+packages. A canonical request link whose ID differs from the package's legacy
+compatibility request pointer is eligible only when the request belongs to
+the exact warehouse order and header, and is an actual physical package member.
+
+Only after specific review and approval:
+
+    npx tsx scripts/review-historical-shipment-projection.ts --execute --shipment-id=N --label-id=N --actor=warehouse-audit --reason="Historical shipment header projection" --review-hash=HASH
+
+The serializable transaction revalidates the complete evidence hash, uses the
+existing WMS header writer, preserves historical carrier cost, external
+fulfillment identity and tracking URL, and proves unchanged durable provider
+work and complete inventory publication exposure through the Inventory
+Planning owner. Any effect or proof mismatch rolls back the header and its
+receipt. The dedicated WMS projection receipt is unique by legacy header,
+physical package, label and parked carrier command; replay checks the stored
+review hash and current projected metadata, and cannot reapply the header.
+
+This is not a shipment notification or inventory dispatch. It never changes
+physical stock, reservations, order lines, COGS, package contents, carrier
+command state, or provider data. After actual projection proof, preview the
+separate explicit historical picked-custody settlement per exact source;
+execute only under its own reviewed hash and publication-neutral policy.

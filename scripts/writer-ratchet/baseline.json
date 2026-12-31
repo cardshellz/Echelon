@@ -1928,6 +1928,9 @@
   "wms.fulfillment_plans": [
     "modules/oms"
   ],
+  "wms.historical_shipment_projection_receipts": [
+    "modules/wms"
+  ],
   "wms.oms_wms_authority_cleanup_audit": [
     "modules/wms"
   ],
