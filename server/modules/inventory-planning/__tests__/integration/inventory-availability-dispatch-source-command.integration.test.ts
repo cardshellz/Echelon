@@ -207,6 +207,35 @@ const historicalEvidenceSql = `
     oms_order_line_id bigint,quantity_pushed integer);
   CREATE TABLE oms.package_allocation_commercial_fulfillment_activations(id bigint PRIMARY KEY,package_allocation_plan_id bigint,channel_fulfillment_push_id bigint);
 `;
+const historicalReturnEvidenceSql = `
+  CREATE SCHEMA returns;
+  CREATE TABLE returns.customer_return_claimed_quantities(wms_order_item_id integer PRIMARY KEY,claimed_quantity bigint);
+  CREATE TABLE returns.return_cases(id bigint PRIMARY KEY,oms_order_id bigint);
+  CREATE TABLE returns.return_case_items(id bigint PRIMARY KEY,return_case_id bigint,oms_order_line_id bigint,wms_order_item_id integer);
+  CREATE TABLE wms.returns(id bigint PRIMARY KEY,order_id integer);
+  CREATE TABLE wms.return_items(id bigint PRIMARY KEY,return_id bigint,order_item_id integer,oms_order_line_id bigint);
+`;
+const historicalRefundAttributionSql = `
+  CREATE SCHEMA IF NOT EXISTS channels;
+  CREATE TABLE IF NOT EXISTS channels.channels(id integer PRIMARY KEY,name text NOT NULL,provider text NOT NULL,status text NOT NULL DEFAULT 'pending_setup',sync_enabled boolean DEFAULT false,sync_mode text DEFAULT 'dry_run');
+  CREATE TABLE IF NOT EXISTS channels.channel_connections(id integer PRIMARY KEY,channel_id integer NOT NULL);
+  ALTER TABLE channels.channel_connections ADD COLUMN IF NOT EXISTS shop_domain text;
+  ALTER TABLE oms.oms_orders ADD COLUMN IF NOT EXISTS channel_id integer,ADD COLUMN IF NOT EXISTS external_order_id text,ADD COLUMN IF NOT EXISTS refund_amount_cents bigint DEFAULT 0;
+  ALTER TABLE oms.oms_order_lines ADD COLUMN IF NOT EXISTS external_line_item_id text;
+  CREATE TABLE oms.oms_order_events(id bigint PRIMARY KEY,order_id bigint,event_type text,details jsonb);
+  CREATE TABLE oms.order_line_adjustments(id bigint PRIMARY KEY,order_id bigint,order_line_id bigint,external_line_item_id text,source_event_id text,source text,adjustment_type text,quantity integer,restock_policy text);
+  CREATE TABLE oms.webhook_inbox(id integer PRIMARY KEY,provider text,topic text,status text,processed_at timestamptz,payload jsonb,source_domain text);
+`;
+const historicalRefundAttributionSeedSql = `
+  INSERT INTO channels.channels(id,name,provider,status) VALUES(999,'Refund proof Shopify','shopify','paused') ON CONFLICT(id) DO UPDATE SET provider='shopify';
+  INSERT INTO channels.channel_connections(id,channel_id,shop_domain) VALUES(999,999,'fixture.myshopify.com') ON CONFLICT(id) DO UPDATE SET shop_domain='fixture.myshopify.com';
+  UPDATE oms.oms_orders SET channel_id=999,external_order_id='9000',refund_amount_cents=100,financial_status='partially_refunded',refunded_at=NOW() WHERE id=900;
+  UPDATE oms.oms_order_lines SET external_line_item_id='9001' WHERE id=800;
+  UPDATE oms.oms_order_lines SET external_line_item_id='9002' WHERE id=801;
+  INSERT INTO oms.oms_order_events VALUES(901,900,'refunded','{"source":"shopify_webhook","refundId":"9900","thisRefundCents":100,"cumulativeRefundCents":100,"refundedLineItems":1}');
+  INSERT INTO oms.order_line_adjustments VALUES(901,900,801,'9002','9900','shopify_webhook','refund',1,'no_restock');
+  INSERT INTO oms.webhook_inbox VALUES(901,'shopify','refunds/create','succeeded',NOW(),'{"id":9900,"order_id":9000,"refund_line_items":[{"line_item_id":9002,"quantity":1,"restock_type":"no_restock"}]}','fixture.myshopify.com');
+`;
 const historicalFixtureSql = `${dispatchRuntimeFixtureSql}
   ALTER TABLE wms.orders ADD COLUMN oms_fulfillment_order_id text, ADD COLUMN source text, ADD COLUMN source_table_id text;
   ALTER TABLE wms.order_items ADD COLUMN oms_order_line_id bigint, ADD COLUMN quantity integer,
@@ -236,6 +265,8 @@ const historicalFixtureSql = `${dispatchRuntimeFixtureSql}
   CREATE TABLE wms.shipping_engine_orders (id bigint PRIMARY KEY,shipment_request_id bigint,provider text,provider_order_id text);
   CREATE TABLE oms.shipstation_label_recovery_work (provider_label_id bigint PRIMARY KEY,state text);
   CREATE TABLE wms.ebay_label_replacement_work (shipping_provider_label_id bigint PRIMARY KEY,state text);
+  ${historicalReturnEvidenceSql}
+  ${historicalRefundAttributionSql}
   ${readFileSync("migrations/900000099000022980001_historical_shipment_projection_receipts.sql","utf8")}`;
 describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owner", () => {
   let database: InventoryCutoverTestDatabase;
@@ -259,9 +290,10 @@ describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owne
     await pool.query(`TRUNCATE inventory.operational_shipment_dispatch_receipts, wms.package_allocation_source_lines,wms.package_allocation_group_source_lines,
       wms.package_allocation_groups,wms.package_allocation_plans,wms.package_allocation_package_bindings,wms.package_allocation_entries,
       wms.shipping_provider_labels,wms.shipping_provider_label_links,wms.carrier_dispatch_commands,wms.carrier_tracking_events,wms.carrier_tracking_event_matches,
-      oms.oms_orders,oms.oms_order_lines,oms.shopify_label_void_work,oms.channel_fulfillment_pushes,
+      oms.oms_orders,oms.oms_order_lines,oms.oms_order_events,oms.order_line_adjustments,oms.webhook_inbox,oms.shopify_label_void_work,oms.channel_fulfillment_pushes,
       oms.channel_fulfillment_push_items,oms.package_allocation_commercial_fulfillment_activations,
-      wms.historical_shipment_projection_receipts,wms.shipment_request_items,wms.shipment_requests,wms.shipping_engine_orders,oms.shipstation_label_recovery_work,wms.ebay_label_replacement_work;
+      wms.historical_shipment_projection_receipts,wms.shipment_request_items,wms.shipment_requests,wms.shipping_engine_orders,oms.shipstation_label_recovery_work,wms.ebay_label_replacement_work,
+      returns.customer_return_claimed_quantities,returns.return_case_items,returns.return_cases,wms.return_items,wms.returns;
       ${dispatchRuntimeSeedSql}
       UPDATE wms.orders SET warehouse_status='shipped',oms_fulfillment_order_id='900',source='oms';
       UPDATE wms.order_items SET oms_order_line_id=800,quantity=5,picked_quantity=5,fulfilled_quantity=5;
@@ -403,7 +435,7 @@ describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owne
       INSERT INTO oms.channel_fulfillment_push_items VALUES(1401,1400,703,800,1);
       INSERT INTO oms.package_allocation_commercial_fulfillment_activations VALUES(1402,202,1400);`);
   }
-  it.each(["strict","custody-only-stale-desired","custody-only-blocked-mapping"])("settles an exact retained split root with no new provider work (%s)", async (mode) => {
+  it.each(["strict","custody-only-stale-desired","custody-only-blocked-mapping","custody-only-partial-refund"])("settles exact historical custody with no new provider work (%s)", async (mode) => {
     const db = await createInventoryCutoverTestDatabase(databaseUrl, disposable, cutoverCompositionBaseSql);
     const real = db.pool;
     try {
@@ -489,6 +521,42 @@ await real.query(migration);
         await projectionTx.query("UPDATE wms.outbound_shipments SET status='shipped' WHERE id=90");
         await check();
       }finally{await projectionTx.query("ROLLBACK");projectionTx.release();}
+      if (mode==="custody-only-partial-refund") {
+        await real.query(historicalReturnEvidenceSql);
+        await real.query(historicalRefundAttributionSql);
+        // Full production publication stack, a whole source and a separate
+        // refunded line: previously only the reduced fixture exercised this proof.
+        await real.query(`UPDATE oms.oms_orders SET financial_status='partially_refunded',refunded_at=NOW() WHERE id=900;
+          UPDATE wms.outbound_shipments SET status='cancelled' WHERE id=91;
+          INSERT INTO oms.oms_order_lines(id,order_id,product_variant_id,quantity,fulfillment_status,authority_fulfillable_quantity,cancelled_quantity,refunded_quantity)
+            VALUES(801,900,105,1,'fulfilled',1,0,1);
+          INSERT INTO wms.order_items(id,order_id,oms_order_line_id,product_id,quantity,picked_quantity,fulfilled_quantity,status,on_hold,requires_shipping)
+            VALUES(72,70,801,105,1,1,1,'completed',false,1);
+          INSERT INTO wms.returns VALUES(1,70);
+          INSERT INTO wms.return_items VALUES(10,1,72,801);
+          INSERT INTO returns.return_cases VALUES(1,900);
+          INSERT INTO returns.return_case_items VALUES(1,1,801,72);`);
+        await real.query(historicalRefundAttributionSeedSql);
+        const fullTool=createHistoricalDispatchTool(real);
+        const review=await fullTool.run({...flags,custodyOnly:true});
+        if(!("reviewHash" in review))throw new Error("Expected custody-only partial-refund preview");
+        expect(review.plan).toMatchObject({quantity:"5",physicalOnHandDelta:"0",reservedQuantityDelta:"0",createsPick:false,createsCogs:false});
+        const durable=async()=>Promise.all(["inventory.inventory_publication_outbox","inventory.publication_selection_work","oms.order_item_costs","wms.carrier_dispatch_commands",
+          "oms.oms_orders","oms.oms_order_lines","returns.customer_return_claimed_quantities","wms.return_items","returns.return_case_items"].map(async(table)=>
+          (await real.query(`SELECT to_jsonb(row) value FROM ${table} row ORDER BY to_jsonb(row)::text`)).rows));
+        const before=await durable();
+        const apply=()=>fullTool.run({...flags,custodyOnly:true,mode:"execute",reviewHash:review.reviewHash});
+        const applied=await apply();
+        expect(applied).toMatchObject({plan:{quantity:"5",physicalOnHandDelta:"0",reservedQuantityDelta:"0"}});
+        expect(await durable()).toEqual(before);
+        expect(await apply()).toEqual(applied);
+        expect(await durable()).toEqual(before);
+        expect((await real.query("SELECT variant_qty,reserved_qty,picked_qty FROM inventory.inventory_levels WHERE id=60")).rows)
+          .toEqual([{variant_qty:10,reserved_qty:4,picked_qty:3}]);
+        expect((await real.query("SELECT source_shipment_item_id,physical_shipment_item_id::text,quantity::text FROM inventory.availability_claim_dispatch_receipts")).rows)
+          .toEqual([{source_shipment_item_id:101,physical_shipment_item_id:"701",quantity:"5"}]);
+        return;
+      }
       await partitionFixture(true,real);
       await flagHistoricalSource("shipstation_duplicate_order_key_repaired",90,real);
       const reviewedTool = createHistoricalDispatchTool(real);
@@ -745,6 +813,100 @@ await real.query(migration);
     await execute(result.reviewHash);
     expect((await pool.query("SELECT * FROM wms.outbound_shipments ORDER BY id")).rows).toEqual(headerBefore);
     expect((await pool.query("SELECT count(*)::int AS count FROM inventory.availability_claim_dispatch_receipts")).rows).toEqual([{count:3}]);
+  });
+  async function partiallyRefundedOrder() {
+    await allocation();
+    await pool.query(`INSERT INTO oms.oms_order_lines(id,order_id,product_variant_id,fulfillment_status,authority_fulfillable_quantity,cancelled_quantity,refunded_quantity)
+      VALUES(801,900,105,'fulfilled',1,0,1);
+      INSERT INTO wms.order_items(id,order_id,oms_order_line_id,product_id,quantity,picked_quantity,fulfilled_quantity,status,on_hold,requires_shipping)
+      VALUES(72,70,801,105,1,1,1,'completed',false,1);`);
+    await pool.query(historicalRefundAttributionSeedSql);
+  }
+  async function unaffectedLinePreview() {
+    const result=await tool().run({...flags,custodyOnly:true});
+    if(!("status" in result)||result.status!=="ready"||!("reviewHash" in result)) throw new Error("Expected reviewed unaffected-line preview");
+    return result;
+  }
+  it("admits an unrefunded complete whole line on a partially refunded terminal order only to explicit custody-neutral preview",async()=>{
+    await partiallyRefundedOrder();
+    const before=await snapshot();
+    await expect(preview()).rejects.toMatchObject({code:"HISTORICAL_DISPATCH_COMMERCIAL_CONFLICT"});
+    const ready=await unaffectedLinePreview();
+    expect(ready.plan).toMatchObject({quantity:"5",physicalOnHandDelta:"0",reservedQuantityDelta:"0",createsPick:false,createsCogs:false});
+    expect(await snapshot()).toEqual(before);
+    await expect(tool().run({...flags,mode:"execute",reviewHash:ready.reviewHash})).rejects.toMatchObject({code:"HISTORICAL_DISPATCH_COMMERCIAL_CONFLICT"});
+    expect(await snapshot()).toEqual(before);
+  });
+  it.each([
+    ["actual line refund","UPDATE oms.oms_order_lines SET refunded_quantity=1"],
+    ["actual cancellation","UPDATE oms.oms_order_lines SET cancelled_quantity=1"],
+    ["fully refunded order","UPDATE oms.oms_orders SET financial_status='refunded'"],
+    ["partial authority","UPDATE oms.oms_order_lines SET authority_fulfillable_quantity=4"],
+    ["current unshipped portion","UPDATE oms.oms_orders SET fulfillment_status='partial'"],
+  ])("retains commercial guard for %s",async(_name,patch)=>{
+    await partiallyRefundedOrder();await pool.query(patch);
+    const before=await snapshot();
+    await expect(unaffectedLinePreview()).rejects.toMatchObject({code:"HISTORICAL_DISPATCH_COMMERCIAL_CONFLICT"});
+    expect(await snapshot()).toEqual(before);
+  });
+  it.each([
+    ["claimed return","INSERT INTO returns.customer_return_claimed_quantities VALUES(71,1)"],
+    ["exact WMS return","INSERT INTO wms.returns VALUES(1,70); INSERT INTO wms.return_items VALUES(10,1,71,800)"],
+    ["exact OMS return","INSERT INTO returns.return_cases VALUES(1,900); INSERT INTO returns.return_case_items VALUES(1,1,800)"],
+    ["direct return journal","INSERT INTO inventory.inventory_transactions(transaction_type,variant_qty_delta,order_id,order_item_id) VALUES('return',1,70,71)"],
+    ["unallocated journal","INSERT INTO inventory.inventory_transactions(transaction_type,variant_qty_delta,order_id) VALUES('return',1,70)"],
+    ["unallocated warehouse return","INSERT INTO wms.returns VALUES(1,70)"],
+    ["unallocated warehouse item","INSERT INTO wms.returns VALUES(1,70); INSERT INTO wms.return_items VALUES(10,1,NULL,NULL)"],
+    ["unallocated commercial case","INSERT INTO returns.return_cases VALUES(1,900)"],
+    ["commercial case exact WMS item without OMS line","INSERT INTO returns.return_cases VALUES(1,900); INSERT INTO returns.return_case_items VALUES(1,1,NULL,71)"],
+    ["unallocated commercial case item","INSERT INTO returns.return_cases VALUES(1,900); INSERT INTO returns.return_case_items VALUES(1,1,NULL,NULL)"],
+    ["warehouse item foreign identity","INSERT INTO wms.returns VALUES(1,70); INSERT INTO wms.return_items VALUES(10,1,999,999)"],
+    ["commercial item foreign identity","INSERT INTO returns.return_cases VALUES(1,900); INSERT INTO returns.return_case_items VALUES(1,1,999,999)"],
+  ])("refuses historical partial-refund exception on %s",async(_name,patch)=>{
+    await partiallyRefundedOrder();await pool.query(patch);
+    const before=await snapshot();
+    await expect(unaffectedLinePreview()).rejects.toMatchObject({code:"HISTORICAL_DISPATCH_RETURN_EVIDENCE_CONFLICT"});
+    expect(await snapshot()).toEqual(before);
+  });
+  it.each([
+    ["provider partial refund with no line detail (eBay)","UPDATE channels.channels SET provider='ebay' WHERE id=999; DELETE FROM oms.order_line_adjustments; DELETE FROM oms.oms_order_events; DELETE FROM oms.webhook_inbox"],
+    ["Shopify order total without attributed events","DELETE FROM oms.oms_order_events"],
+    ["money-only refund without line attribution","UPDATE oms.oms_order_events SET details=jsonb_set(details,'{refundedLineItems}','0'); UPDATE oms.webhook_inbox SET payload=jsonb_set(payload,'{refund_line_items}','[]'); DELETE FROM oms.order_line_adjustments"],
+    ["provider inbox not successfully applied","UPDATE oms.webhook_inbox SET status='failed'"],
+    ["duplicate provider receipt","INSERT INTO oms.webhook_inbox SELECT 902,provider,topic,status,processed_at,payload,source_domain FROM oms.webhook_inbox WHERE id=901"],
+    ["unknown sibling disposition","UPDATE oms.order_line_adjustments SET restock_policy='unknown'; UPDATE oms.webhook_inbox SET payload=payload #- '{refund_line_items,0,restock_type}'"],
+    ["wrong store receipt","UPDATE oms.webhook_inbox SET source_domain='other.myshopify.com'"],
+    ["wrong external order receipt","UPDATE oms.webhook_inbox SET payload=jsonb_set(payload,'{order_id}','1234')"],
+    ["missing canonical adjustment","DELETE FROM oms.order_line_adjustments"],
+    ["canonical sibling quantity differs from provider","UPDATE oms.order_line_adjustments SET quantity=2"],
+    ["provider line points to reviewed target","UPDATE oms.webhook_inbox SET payload=jsonb_set(payload,'{refund_line_items,0,line_item_id}','9001')"],
+    ["refund event amount differs from order","UPDATE oms.oms_orders SET refund_amount_cents=200"],
+    ["unattributed additional local refunded quantity","UPDATE oms.oms_order_lines SET refunded_quantity=2 WHERE id=801"],
+  ])("cannot infer unaffected refund attribution: %s",async(_name,patch)=>{
+    await partiallyRefundedOrder();await pool.query(patch);
+    const before=await snapshot();
+    await expect(unaffectedLinePreview()).rejects.toMatchObject({code:"HISTORICAL_DISPATCH_REFUND_ATTRIBUTION_UNPROVEN"});
+    expect(await snapshot()).toEqual(before);
+  });
+  it("rechecks provider refund attribution under the apply transaction",async()=>{
+    await partiallyRefundedOrder();const ready=await unaffectedLinePreview();
+    await pool.query("UPDATE oms.webhook_inbox SET status='failed'");const before=await snapshot();
+    await expect(tool().run({...flags,custodyOnly:true,mode:"execute",reviewHash:ready.reviewHash})).rejects.toMatchObject({code:"HISTORICAL_DISPATCH_REFUND_ATTRIBUTION_UNPROVEN"});
+    expect(await snapshot()).toEqual(before);
+  });
+  it("rechecks newly recorded return evidence inside the exact locked apply transaction",async()=>{
+    await partiallyRefundedOrder();
+    const ready=await unaffectedLinePreview();
+    await pool.query("INSERT INTO returns.customer_return_claimed_quantities VALUES(71,1)");
+    const before=await snapshot();
+    await expect(tool().run({...flags,custodyOnly:true,mode:"execute",reviewHash:ready.reviewHash})).rejects.toMatchObject({code:"HISTORICAL_DISPATCH_RETURN_EVIDENCE_CONFLICT"});
+    expect(await snapshot()).toEqual(before);
+  });
+  it("does not extend the partial-refund exception to historical partition sources",async()=>{
+    await partitionFixture();await pool.query("UPDATE oms.oms_orders SET financial_status='partially_refunded',refunded_at=NOW()");
+    const before=await snapshot();
+    await expect(unaffectedLinePreview()).rejects.toMatchObject({code:"HISTORICAL_DISPATCH_COMMERCIAL_CONFLICT"});
+    expect(await snapshot()).toEqual(before);
   });
   it("whole-source historical application-failed command can prove carrier without pretending application succeeded", async () => {
     await allocation();

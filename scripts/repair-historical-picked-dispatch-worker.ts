@@ -8,6 +8,8 @@ import { publishReviewedHistoricalDispatchInsideTransaction } from "../server/mo
 import type { CanonicalClaimDispatchBeforeCommit } from "../server/modules/inventory-planning/inventory-availability-dispatch.port.api";
 import { canonicalClaimDispatchSourceRequestSchema, assertCommittedPartitionSiblingDispatchPg } from "../server/modules/inventory-planning/inventory-availability-dispatch-source-command.api";
 import type { Flags } from "./repair-historical-picked-dispatch-cli";
+import { readHistoricalUnaffectedLineReturnProof } from "../server/modules/returns/historical-unrefunded-line.api";
+import { readHistoricalSiblingRefundAttribution } from "../server/modules/oms/historical-refund-attribution.api";
 
 function fail(code: string, message: string): never { throw Object.assign(new Error(message), { code }); }
 function requireFact(condition: boolean, code: string, message: string): asserts condition {
@@ -31,7 +33,7 @@ export async function readSourceRequest(client: PoolClient, flags: Flags) {
  * transaction. No new provider actions or correction replays are authorized.
  */
 export function createHistoricalDispatchProof(owner: WmsCanonicalClaimDispatchSourceOwner,
-  inventory: PostgresCanonicalClaimInventoryRepository): ReviewedCanonicalDispatchProof {
+  inventory: PostgresCanonicalClaimInventoryRepository, custodyOnly = false): ReviewedCanonicalDispatchProof {
   return async (client, plan, locked) => {
     const { command } = plan;
     requireFact(plan.pickedTargetQtyBefore === command.quantity,
@@ -52,12 +54,25 @@ export function createHistoricalDispatchProof(owner: WmsCanonicalClaimDispatchSo
       ${locked ? "FOR SHARE OF orders,line" : ""}`, [command.orderItemId, command.orderId, command.productVariantId])).rows[0];
     requireFact(!!commercial && commercial.order_fulfillment_status === "fulfilled"
       && commercial.line_fulfillment_status === "fulfilled" && !["cancelled","refunded"].includes(commercial.status)
-      && !["refunded","voided"].includes(commercial.financial_status) && !commercial.cancelled_at && !commercial.refunded_at
+      && !["refunded","voided"].includes(commercial.financial_status) && !commercial.cancelled_at
+      && ((!commercial.refunded_at && commercial.financial_status !== "partially_refunded") ||
+        (custodyOnly && !wmsProof.partition && commercial.financial_status === "partially_refunded" &&
+          !!commercial.refunded_at && commercial.quantity === commercial.authority_fulfillable_quantity))
       && commercial.cancelled_quantity === 0 && commercial.refunded_quantity === 0
       && commercial.quantity > 0 && commercial.fulfilled_quantity === commercial.quantity
       && commercial.picked_quantity === commercial.quantity && commercial.quantity >= commercial.authority_fulfillable_quantity,
     "HISTORICAL_DISPATCH_COMMERCIAL_CONFLICT", "Exact OMS and WMS line must agree on complete non-refunded fulfillment");
 
+    // An order-wide partial refund is not proof that this independently
+    // complete, unrefunded line was returned. Admit only the explicit
+    // whole-source custody-neutral policy with zero exact return authority
+    // and no ambiguous order return evidence. Actual refunded/cancelled
+    // lines, fully refunded orders and split evidence remain excluded.
+    const unaffectedLineReturnProof= commercial.financial_status === "partially_refunded"
+      ? await readHistoricalUnaffectedLineReturnProof(client,{wmsOrderId:command.orderId,wmsOrderItemId:command.orderItemId,
+        omsOrderId:commercial.oms_order_id,omsOrderLineId:commercial.line_id}) : null;
+    const siblingRefundAttribution= commercial.financial_status === "partially_refunded"
+      ? await readHistoricalSiblingRefundAttribution(client,{omsOrderId:commercial.oms_order_id,omsOrderLineId:commercial.line_id}) : null;
     // All remaining physical source rows for the line must be accounted for.
     // Ordinary historical customer sources with reversals, split lineage or
     // previous legacy shipment debit are review-only, including voided debits.
@@ -158,7 +173,8 @@ export function createHistoricalDispatchProof(owner: WmsCanonicalClaimDispatchSo
 
     const costs = await inventory.loadDispatchCosts({ client, costIds: plan.resources.flatMap((resource) =>
       resource.lots.flatMap((lot) => lot.picks.map((pick) => pick.orderItemCostId))) });
-    return { wmsProof, commercial, physical, activated, costs, settledSiblings };
+    return { wmsProof, commercial, physical, activated, costs, settledSiblings,
+      ...(unaffectedLineReturnProof ? { unaffectedLineReturnProof, siblingRefundAttribution } : {}) };
   };
 }
 
@@ -168,7 +184,6 @@ export function createHistoricalDispatchTool(pool: Pick<Pool, "connect">,
   const resolver = new PostgresCanonicalClaimDispatchSourceCommandResolver(owner);
   const inventory = new PostgresCanonicalClaimInventoryRepository();
   const repository = new PostgresCanonicalClaimDispatchRepository(pool, owner, inventory, beforeCommit, () => new Date());
-  const proof = createHistoricalDispatchProof(owner, inventory);
   return {
     async run(flags: Flags) {
       if (!flags.sourceItemId) {
@@ -176,6 +191,7 @@ export function createHistoricalDispatchTool(pool: Pick<Pool, "connect">,
         return readDiscovery(pool, flags.limit);
       }
       const publicationPolicy = flags.custodyOnly ? "prove_no_exposure_change" as const : undefined;
+      const proof = createHistoricalDispatchProof(owner, inventory, flags.custodyOnly === true);
       if (flags.mode === "dry-run") {
         const preview = await repository.previewPrepared(async (client) =>
           resolver.preview(client, await readSourceRequest(client, flags)), proof, publicationPolicy);
