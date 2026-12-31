@@ -1721,7 +1721,7 @@ describe("PostgresInventoryAvailabilityClaimRepository", () => {
     expect(writer.executePackageOperation).not.toHaveBeenCalled();
   });
 
-  it("executes a hashed package operation and records exact output ownership atomically", async () => {
+  it.each([null, 2])("executes a hashed package operation and records exact output ownership atomically (designated feeder %s)", async (designatedFeeder) => {
     const plan = packageClaimPlan();
     const command = {
       claimId: "9",
@@ -1730,7 +1730,7 @@ describe("PostgresInventoryAvailabilityClaimRepository", () => {
       actor: "test-user",
       reason: "unit test",
     };
-    const fake = createPool(async (text) => {
+    const fake = createPool(async (text, values) => {
       if (text.startsWith("BEGIN") || text === "COMMIT") return { rows: [] };
       if (text.includes("FROM inventory.availability_claim_commands")) return { rows: [] };
       if (text.includes("FROM inventory.availability_runtime_authority")) {
@@ -1796,6 +1796,10 @@ describe("PostgresInventoryAvailabilityClaimRepository", () => {
             released_executions: "0",
           }],
         };
+      }
+      if (text === "SELECT parent_location_id FROM warehouse.warehouse_locations WHERE id=$1 FOR SHARE") {
+        expect(values).toEqual([3]);
+        return { rows: [{ parent_location_id: designatedFeeder }] };
       }
       if (text.includes("parent_operation_key = $2")) return { rows: [] };
       if (text.includes("FROM inventory.availability_claim_operation_inputs")) {
@@ -1886,6 +1890,7 @@ describe("PostgresInventoryAvailabilityClaimRepository", () => {
     });
     expect(fake.query.mock.calls[0][0]).toContain("BEGIN");
     expect(fake.query.mock.calls[1][0]).toContain("inventory.cost_graph");
+    expect(fake.query).toHaveBeenCalledWith("SELECT parent_location_id FROM warehouse.warehouse_locations WHERE id=$1 FOR SHARE", [3]);
     expect(writer.executePackageOperation).toHaveBeenCalledOnce();
     expect(writer.executePackageOperation).toHaveBeenCalledWith(expect.objectContaining({
       claimId: BigInt(9),
