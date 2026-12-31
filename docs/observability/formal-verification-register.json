@@ -736,6 +736,44 @@
             }
           ],
           "remainingProof": "Read-only exact deployed previews of complete shipped partitions; separately authorize each bounded historical repair and verify every receipt, picked conservation, and unchanged exposure. Queued/held, returned, adjusted, ambiguous partitions remain separate."
+        },
+        {
+          "invariant": "Settled saved-label history-status retries cannot lease new work while the exact upstream package history is in stale-generation human review with no invalidation. Pending/new work, return captures, other errors, expired leases and reopened or invalidated history remain eligible; capture diagnostics distinguish waits from errors.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/returns/__tests__/integration/customer-return-complex-flow.test.ts",
+              "caseName": "defers only settled saved-label retries with exact upstream history review and resumes on new invalidation"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/returns/__tests__/integration/customer-return-complex-flow.test.ts",
+              "caseName": "allows a saved-label retry after its exact history leaves review even without a new invalidation"
+            },
+            {
+              "kind": "unit",
+              "file": "server/modules/shipping/__tests__/unit/saved-label-status.test.ts",
+              "caseName": "reports exact history-review waits separately from status capture errors"
+            },
+            {
+              "kind": "unit",
+              "file": "server/modules/shipping/__tests__/unit/carrier-tracking-reconciliation.scheduler.test.ts",
+              "caseName": "logs saved-label history waits without reporting them as carrier dispatch attempts"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/saved-label-history-wait/SavedLabelHistoryWait.tla",
+              "configuration": "verification/saved-label-history-wait/SavedLabelHistoryWait.cfg",
+              "caseName": "NoRetriesWhileBlocked"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/saved-label-history-wait/SavedLabelHistoryWait.tla",
+              "configuration": "verification/saved-label-history-wait/SavedLabelHistoryWait.cfg",
+              "caseName": "NoLostEligibleWork"
+            }
+          ],
+          "remainingProof": "Verify actual exact history wait job attempts remain stable after ordinary deployed sweeps and eligible status capture continues; a real history reopen or invalidation must allow ordinary resumption without forced provider activity."
         }
       ]
     },

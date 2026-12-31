@@ -735,6 +735,29 @@
       "configuration": "verification/historical-partition-member/change-exposure.cfg",
       "expected": "violation",
       "invariant": "NoExposureChange"
+    },
+    {
+      "model": "verification/saved-label-history-wait/SavedLabelHistoryWait.tla",
+      "configuration": "verification/saved-label-history-wait/SavedLabelHistoryWait.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/saved-label-history-wait/SavedLabelHistoryWait.tla",
+      "configuration": "verification/saved-label-history-wait/ignore-wait.cfg",
+      "expected": "violation",
+      "invariant": "NoRetriesWhileBlocked"
+    },
+    {
+      "model": "verification/saved-label-history-wait/SavedLabelHistoryWait.tla",
+      "configuration": "verification/saved-label-history-wait/never-resume.cfg",
+      "expected": "violation",
+      "invariant": "NoLostEligibleWork"
+    },
+    {
+      "model": "verification/saved-label-history-wait/SavedLabelHistoryWait.tla",
+      "configuration": "verification/saved-label-history-wait/ignore-lease.cfg",
+      "expected": "violation",
+      "invariant": "NoLostEligibleWork"
     }
   ]
 }

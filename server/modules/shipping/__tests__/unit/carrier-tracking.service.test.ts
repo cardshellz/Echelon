@@ -167,13 +167,13 @@ describe("CarrierTrackingService", () => {
     const captureSavedLabels=vi.fn(async()=>{
       expect(repository.listEventsPendingReconciliation).toHaveBeenCalled();
       expect(repository.claimDispatchCommands).toHaveBeenCalled();
-      return {errors:2};
+      return {errors:2,claimed:3,completed:3,historyReviewWaiting:109,historyReviewDue:56};
     });
     const service=new CarrierTrackingService({repository,clock:{now:()=>new Date(now)},logger:log,captureSavedLabels,
       dispatchAuthority:{confirmDispatch:async()=>{throw new Error("Unexpected synthetic dispatch command");}}});
-    expect((await service.reconcileUnresolved()).errors).toBe(2);
+    expect(await service.reconcileUnresolved()).toMatchObject({errors:2,savedLabelCapture:{errors:2,claimed:3,completed:3,historyReviewWaiting:109,historyReviewDue:56}});
     captureSavedLabels.mockRejectedValueOnce(new Error("synthetic provider outage"));
-    expect((await service.reconcileUnresolved()).errors).toBe(1);
+    expect(await service.reconcileUnresolved()).toMatchObject({errors:1,savedLabelCapture:null});
     expect(log.error).toHaveBeenCalledWith(expect.objectContaining({code:"SAVED_LABEL_STATUS_SWEEP_FAILED"}));
   });
   it("cannot enqueue an outbound dispatch from status-only delivery evidence, even if the existing label has outbound links",async()=>{

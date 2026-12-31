@@ -149,7 +149,12 @@ export interface CarrierTrackingWebhookReplayContext {
   idempotencyKey: string;
 }
 
+export interface CarrierTrackingSavedLabelCaptureSummary {
+  claimed?:number; completed?:number; errors:number;
+  historyReviewWaiting?:number|null; historyReviewDue?:number|null;
+}
 export interface CarrierTrackingReconciliationResult {
+  savedLabelCapture?:CarrierTrackingSavedLabelCaptureSummary|null;
   hydrationsClaimed: number;
   hydrationsCompleted: number;
   hydrationsRetryScheduled: number;
@@ -249,7 +254,7 @@ export class CarrierTrackingService implements ShippingProviderLabelObserver {
       dispatchLeaseOwner?: string;
       /** Channel-owned correction intake; no remote mutation during observation. */
       labelVoidObserver?: { observe(labelId: number): Promise<void> };
-      captureSavedLabels?: () => Promise<{ errors: number }>;
+      captureSavedLabels?: () => Promise<CarrierTrackingSavedLabelCaptureSummary>;
     },
   ) {}
 
@@ -656,10 +661,13 @@ export class CarrierTrackingService implements ShippingProviderLabelObserver {
       const capture = await this.dependencies.captureSavedLabels?.();
       if (capture) {
         if (!Number.isSafeInteger(capture.errors) || capture.errors < 0) throw new Error("Invalid shipping capture result");
+        summary.savedLabelCapture={claimed:capture.claimed,completed:capture.completed,errors:capture.errors,
+          historyReviewWaiting:capture.historyReviewWaiting??null,historyReviewDue:capture.historyReviewDue??null};
         summary.errors += capture.errors;
       }
     }
     catch {
+      summary.savedLabelCapture=null;
       summary.errors += 1;
       this.dependencies.logger.error({ code: "SAVED_LABEL_STATUS_SWEEP_FAILED", message: "Saved-label tracking capture will retry on the next sweep." });
     }

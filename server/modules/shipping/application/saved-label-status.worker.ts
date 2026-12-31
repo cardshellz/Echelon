@@ -18,6 +18,10 @@ import {
 import type { SalesChannelDeliveryEvidenceStore } from "../infrastructure/sales-channel-delivery.repository";
 
 const ACTIVE_POLL_MS = 6 * 60 * 60_000;
+export interface SavedLabelStatusSweepResult {
+  claimed: number; completed: number; errors: number;
+  historyReviewWaiting: number | null; historyReviewDue: number | null;
+}
 /** Lease fencing and immutable attempts make retries safe. Capture performs
  * provider GETs and shipping-owned status writes, never buys or refunds. */
 export class SavedLabelStatusWorker {
@@ -37,14 +41,14 @@ export class SavedLabelStatusWorker {
   ) {}
   async run(
     limit = 5,
-  ): Promise<{ claimed: number; completed: number; errors: number }> {
+  ): Promise<SavedLabelStatusSweepResult> {
     z.number().int().min(1).max(10).parse(limit);
     const claims = await this.dependencies.store.claim(
       limit,
       this.dependencies.now(),
       this.dependencies.newToken(),
     );
-    const result = { claimed: claims.length, completed: 0, errors: 0 };
+    const result:SavedLabelStatusSweepResult = { claimed: claims.length, completed: 0, errors: 0, historyReviewWaiting:null,historyReviewDue:null };
     for (const claim of claims) {
       let outcome: SavedLabelStatusOutcome;
       try {
@@ -196,6 +200,16 @@ export class SavedLabelStatusWorker {
           jobId: claim.id,
           attempt: claim.attempt,
         });
+    }
+    try {
+      const waits=await this.dependencies.store.countHistoryReviewWaits?.(this.dependencies.now());
+      if (waits) {
+        result.historyReviewWaiting=waits.waiting;
+        result.historyReviewDue=waits.due;
+      }
+    } catch {
+      // A failed optional diagnostic is unknown, never a success or zero.
+      // It must not interfere with settled capture work or mislabel transport errors.
     }
     return result;
   }

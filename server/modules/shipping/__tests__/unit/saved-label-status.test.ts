@@ -89,6 +89,15 @@ function fixture() {
   };
 }
 describe("adversarial durable shipping status capture", () => {
+  it("reports exact history-review waits separately from status capture errors",async()=>{
+    const s=fixture();s.store.claim.mockResolvedValue([]);
+    const waits=vi.fn(async()=>({waiting:109,due:56}));
+    const worker=new SavedLabelStatusWorker({store:{...s.store,countHistoryReviewWaits:waits},source:s.reader,tracking:s.tracking,report:s.report,now:()=>new Date(now),newToken:()=>s.claim.token});
+    expect(await worker.run()).toEqual({claimed:0,completed:0,errors:0,historyReviewWaiting:109,historyReviewDue:56});
+    expect(waits).toHaveBeenCalledWith(now);expect(s.reader.read).not.toHaveBeenCalled();
+    waits.mockRejectedValueOnce(new Error("synthetic diagnostic outage"));
+    expect(await worker.run()).toEqual({claimed:0,completed:0,errors:0,historyReviewWaiting:null,historyReviewDue:null});
+  });
   it("retries a failed evidence append before closing capture or advancing delivery", async () => {
     const s=fixture(), provider=complexProvider();
     s.claim.kind="history"; s.claim.sourceId=100; s.claim.providerReference="901"; s.claim.trackingNumber="SYNTHETIC-OUTBOUND-1";
