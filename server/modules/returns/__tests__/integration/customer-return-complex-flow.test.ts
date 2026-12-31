@@ -647,6 +647,46 @@ integration(
       await expect(enqueueSavedLabelStatus(pool,{kind:"history",sourceId:100,providerReference:"901",trackingNumber:"ANOTHER-TRACK"},instant)).rejects.toThrow(/IDENTITY_CHANGED/);
     });
 
+    it("defers only settled saved-label retries with exact upstream history review and resumes on new invalidation",async()=>{
+      await pool.query(`INSERT INTO wms.shipping_package_history_jobs(oms_order_id,state,generation,computed_generation,last_error_code,attempts)
+        VALUES(100,'review',2,NULL,'PACKAGE_HISTORY_LABEL_STATE_CHANGED',8)
+        ON CONFLICT(oms_order_id) DO UPDATE SET state='review',generation=2,computed_generation=NULL,last_error_code='PACKAGE_HISTORY_LABEL_STATE_CHANGED',attempts=8;
+        DELETE FROM wms.shipping_package_history_invalidations WHERE oms_order_id=100;`);
+      for(const [reference,sourceId] of [["901",100],["902",100],["903",100],["904",100],["905",100],["906",999]] as const)
+        await enqueueSavedLabelStatus(pool,{kind:"history",sourceId,providerReference:reference,trackingNumber:"SYNTHETIC-"+reference},instant);
+      await enqueueSavedLabelStatus(pool,{kind:"return",sourceId:1,providerReference:"se-907",trackingNumber:"SYNTHETIC-907"},instant);
+      const store=new PostgresSavedLabelStatusStore(pool);
+      await pool.query(`UPDATE wms.saved_label_status_jobs SET state='active',last_error_code='SAVED_LABEL_STATUS_SOURCE_REFRESHING',attempt_count=65,failure_count=65
+        WHERE provider_reference IN ('901','902','905','906','se-907');
+        UPDATE wms.saved_label_status_jobs SET state='active',last_error_code='SAVED_LABEL_STATUS_CAPTURE_FAILED' WHERE provider_reference='904';
+        UPDATE wms.saved_label_status_jobs SET next_attempt_at=next_attempt_at+interval '1 hour' WHERE provider_reference='902';
+        UPDATE wms.saved_label_status_jobs SET lease_token='19600000-0000-4000-8000-000000000107',lease_until=next_attempt_at-interval '1 minute' WHERE provider_reference='905';`);
+      expect(await store.countHistoryReviewWaits(instant)).toEqual({waiting:2,due:1});
+      const before=(await pool.query("SELECT to_jsonb(j) AS value FROM wms.saved_label_status_jobs j WHERE provider_reference IN ('901','902') ORDER BY id")).rows;
+      const claimed=await store.claim(10,instant,"19600000-0000-4000-8000-000000000108");
+      expect(claimed.map(x=>x.providerReference).sort()).toEqual(["903","904","905","906","se-907"]);
+      expect((await pool.query("SELECT to_jsonb(j) AS value FROM wms.saved_label_status_jobs j WHERE provider_reference IN ('901','902') ORDER BY id")).rows).toEqual(before);
+      expect(await store.claim(10,instant,"19600000-0000-4000-8000-000000000109")).toEqual([]);
+      expect(await store.countHistoryReviewWaits(instant)).toEqual({waiting:2,due:1});
+      await pool.query("INSERT INTO wms.shipping_package_history_invalidations(oms_order_id) VALUES(100)");
+      expect(await store.countHistoryReviewWaits(instant)).toEqual({waiting:0,due:0});
+      const resumed=await store.claim(10,instant,"19600000-0000-4000-8000-000000000110");
+      expect(resumed.map(x=>x.providerReference)).toEqual(["901"]);
+      expect(resumed[0].attempt).toBe(66);
+    });
+    it("allows a saved-label retry after its exact history leaves review even without a new invalidation",async()=>{
+      await pool.query(`INSERT INTO wms.shipping_package_history_jobs(oms_order_id,state,generation,computed_generation,last_error_code)
+        VALUES(100,'review',2,NULL,'PACKAGE_HISTORY_PROVIDER_UNAVAILABLE')
+        ON CONFLICT(oms_order_id) DO UPDATE SET state='review',generation=2,computed_generation=NULL,last_error_code='PACKAGE_HISTORY_PROVIDER_UNAVAILABLE';
+        DELETE FROM wms.shipping_package_history_invalidations WHERE oms_order_id=100;`);
+      await enqueueSavedLabelStatus(pool,{kind:"history",sourceId:100,providerReference:"911",trackingNumber:"SYNTHETIC-911"},instant);
+      await pool.query("UPDATE wms.saved_label_status_jobs SET state='active',last_error_code='SAVED_LABEL_STATUS_SOURCE_REFRESHING'");
+      const store=new PostgresSavedLabelStatusStore(pool);
+      expect(await store.claim(1,instant,"19600000-0000-4000-8000-000000000111")).toEqual([]);
+      await pool.query("UPDATE wms.shipping_package_history_jobs SET state='retry' WHERE oms_order_id=100");
+      expect(await store.countHistoryReviewWaits(instant)).toEqual({waiting:0,due:0});
+      expect((await store.claim(1,instant,"19600000-0000-4000-8000-000000000112")).map(x=>x.providerReference)).toEqual(["911"]);
+    });
     it("never lets historical tracking backlog starve a new return or normal shipment",async()=>{
       await pool.query(`INSERT INTO wms.saved_label_status_jobs(source_kind,source_id,provider_reference,tracking_number,priority,next_attempt_at,created_at,updated_at)
         SELECT 'history',100,n::text,'OLD-'||n,2,$1,$1,$1 FROM generate_series(1,30)n`,[instant]);

@@ -43,6 +43,8 @@ export function startCarrierTrackingReconciliationScheduler(
           || result.labelsScanned > 0
           || result.scanned > 0
           || result.dispatchCommandsClaimed > 0
+          || (result.savedLabelCapture?.claimed??0)>0
+          || (result.savedLabelCapture?.historyReviewWaiting??0)>0
           || result.errors > 0) {
         logger.info({
           code: "CARRIER_TRACKING_RECONCILIATION_COMPLETED",
@@ -80,6 +82,7 @@ export function startCarrierTrackingReconciliationScheduler(
             dispatchCommandsRetryScheduled: result.dispatchCommandsRetryScheduled,
             dispatchCommandsReviewRequired: result.dispatchCommandsReviewRequired,
             dispatchAuthorityConfigured: result.dispatchAuthorityConfigured,
+            savedLabelCapture: result.savedLabelCapture??null,
             errors: result.errors,
           },
         });

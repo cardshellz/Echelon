@@ -21,7 +21,21 @@ export interface SavedLabelStatusOutcome {
   status: string | null;
   nextAttemptAt: Date | null;
 }
+export interface SavedLabelHistoryReviewWaits { waiting: number; due: number; }
+/** Status capture depends on an exact current package-history document. A
+ * previously settled retry cannot find one while that same order is under
+ * stale-generation human review with no new invalidation. This is only a
+ * scheduling observation; neither owner state nor attempt history is changed. */
+const historicalReviewWait = `(j.source_kind='history' AND j.state='active'
+  AND j.last_error_code='SAVED_LABEL_STATUS_SOURCE_REFRESHING'
+  AND j.lease_token IS NULL AND j.lease_until IS NULL
+  AND EXISTS(SELECT 1 FROM wms.shipping_package_history_jobs history
+    WHERE history.oms_order_id=j.source_id AND history.state='review'
+      AND history.computed_generation IS DISTINCT FROM history.generation
+      AND NOT EXISTS(SELECT 1 FROM wms.shipping_package_history_invalidations dirty
+        WHERE dirty.oms_order_id=history.oms_order_id)))`;
 export interface SavedLabelStatusStore {
+  countHistoryReviewWaits?(now: Date): Promise<SavedLabelHistoryReviewWaits>;
   claim(
     limit: number,
     now: Date,
@@ -73,9 +87,10 @@ export class PostgresSavedLabelStatusStore implements SavedLabelStatusStore {
     const now = z.date().parse(instant);
     const rows = (
       await this.pool.query(
-        `WITH due AS (SELECT id FROM wms.saved_label_status_jobs
-      WHERE state IN ('pending','active') AND next_attempt_at<=$1 AND (lease_until IS NULL OR lease_until<=$1)
-      ORDER BY priority,next_attempt_at,id LIMIT $2 FOR UPDATE SKIP LOCKED)
+        `WITH due AS (SELECT j.id FROM wms.saved_label_status_jobs j
+      WHERE j.state IN ('pending','active') AND j.next_attempt_at<=$1 AND (j.lease_until IS NULL OR j.lease_until<=$1)
+      AND NOT ${historicalReviewWait}
+      ORDER BY j.priority,j.next_attempt_at,j.id LIMIT $2 FOR UPDATE OF j SKIP LOCKED)
       UPDATE wms.saved_label_status_jobs j SET lease_token=$3,lease_until=$4,attempt_count=attempt_count+1,updated_at=$1
       FROM due WHERE j.id=due.id RETURNING j.id,j.source_kind,j.source_id,j.provider_reference,j.tracking_number,j.attempt_count,j.failure_count`,
         [
@@ -99,6 +114,12 @@ export class PostgresSavedLabelStatusStore implements SavedLabelStatusStore {
       token,
       startedAt: now,
     }));
+  }
+  async countHistoryReviewWaits(instant: Date): Promise<SavedLabelHistoryReviewWaits> {
+    const now=z.date().parse(instant);
+    const result=await this.pool.query(`SELECT count(*)::int AS waiting,count(*) FILTER(WHERE j.next_attempt_at<=$1)::int AS due
+      FROM wms.saved_label_status_jobs j WHERE ${historicalReviewWait}`,[now]);
+    return z.object({waiting:z.number().int().nonnegative(),due:z.number().int().nonnegative()}).parse(result.rows[0]);
   }
   async settle(
     claim: SavedLabelStatusClaim,

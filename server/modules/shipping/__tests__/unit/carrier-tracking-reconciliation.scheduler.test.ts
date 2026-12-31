@@ -92,6 +92,15 @@ describe("carrier tracking reconciliation scheduler", () => {
     handle.stop();
   });
 
+  it("logs saved-label history waits without reporting them as carrier dispatch attempts",async()=>{
+    vi.useFakeTimers();const info=vi.fn();
+    const capture={claimed:0,completed:0,errors:0,historyReviewWaiting:109,historyReviewDue:56};
+    const handle=startCarrierTrackingReconciliationScheduler({reconcileUnresolved:vi.fn().mockResolvedValue({...emptyResult,dispatchCommandsClaimed:0,savedLabelCapture:capture})},
+      {info,warn:vi.fn(),error:vi.fn()},{initialDelayMs:100,intervalMs:1000});
+    await vi.advanceTimersByTimeAsync(100);
+    expect(info).toHaveBeenCalledWith(expect.objectContaining({code:"CARRIER_TRACKING_RECONCILIATION_COMPLETED",context:expect.objectContaining({savedLabelCapture:capture,dispatchCommandsClaimed:0,errors:0})}));
+    handle.stop();
+  });
   it("does not overlap sweeps and stops future work", async () => {
     vi.useFakeTimers();
     const first = deferred<typeof emptyResult>();

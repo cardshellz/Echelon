@@ -759,7 +759,7 @@ export function createServices(
     trackingEventsClient: createShipStationTrackingEventsClient(),
     dispatchAuthority: dispatchAuthorityProxy,
     labelVoidObserver: shopifyLabelLifecycle,
-    captureSavedLabels: (): Promise<{ errors: number }> => savedLabelStatus.run(),
+    captureSavedLabels: () => savedLabelStatus.run(),
   });
   const savedLabelStatus: SavedLabelStatusWorker = new SavedLabelStatusWorker({
     store: new PostgresSavedLabelStatusStore(databasePool),
