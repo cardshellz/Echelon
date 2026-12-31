@@ -193,9 +193,9 @@ const historicalEvidenceSql = `
   CREATE TABLE wms.package_allocation_package_bindings(id bigint PRIMARY KEY,package_allocation_group_id bigint,provider text,provider_physical_shipment_id text);
   CREATE TABLE wms.shipping_provider_labels(id bigint PRIMARY KEY,provider text,provider_label_id text,tracking_number text,
     label_status text,voided_at timestamptz,label_direction text,normalized_tracking_number text);
-  CREATE TABLE wms.carrier_dispatch_commands(id bigint PRIMARY KEY,shipping_provider_label_id bigint,carrier_tracking_event_id bigint,status text,lease_expires_at timestamptz,lease_owner text,last_error_code text);
+  CREATE TABLE wms.carrier_dispatch_commands(id bigint PRIMARY KEY,shipping_provider_label_id bigint,carrier_tracking_event_id bigint,status text,lease_expires_at timestamptz,lease_owner text,last_error_code text,source text,created_by text,result_evidence jsonb DEFAULT '{}',next_attempt_at timestamptz,succeeded_at timestamptz,attempt_count integer DEFAULT 0,consecutive_failure_count integer DEFAULT 0);
   CREATE TABLE wms.shipping_provider_label_links(shipping_provider_label_id bigint,legacy_wms_shipment_id integer,source text);
-  CREATE TABLE wms.carrier_tracking_events(id bigint PRIMARY KEY,dispatch_evidence text,normalized_tracking_number text);
+  CREATE TABLE wms.carrier_tracking_events(id bigint PRIMARY KEY,dispatch_evidence text,normalized_tracking_number text,event_hash text);
   CREATE TABLE wms.carrier_tracking_event_matches(id bigint PRIMARY KEY,carrier_tracking_event_id bigint,shipping_provider_label_id bigint,
     match_status text,created_at timestamptz);
 
@@ -720,6 +720,49 @@ await real.query(migration);
     await pool.query("UPDATE wms.carrier_dispatch_commands SET status='review_required',last_error_code='CARRIER_DISPATCH_APPLICATION_FAILED'");
     const result=await preview(); expect(result.plan.command.physicalShipmentItemId).toBe("701");
     await execute(result.reviewHash); expect((await pool.query("SELECT status FROM wms.carrier_dispatch_commands")).rows).toEqual([{status:"review_required"}]);
+  });
+  async function parkReviewedCarrierEvidence() {
+    const eventHash = "a".repeat(64);
+    await pool.query("UPDATE wms.carrier_tracking_events SET event_hash=$1 WHERE id=1100",[eventHash]);
+    await pool.query(`UPDATE wms.carrier_dispatch_commands SET status='review_required',
+      last_error_code='HISTORICAL_CUSTODY_EVIDENCE_ONLY',source='reviewed_historical_tracking',
+      created_by='warehouse-audit',result_evidence=$1::jsonb,lease_owner=NULL,lease_expires_at=NULL,
+      next_attempt_at=NULL,succeeded_at=NULL,attempt_count=0,consecutive_failure_count=0 WHERE id=1200`,
+      [JSON.stringify({reviewPolicy:"historical_custody_evidence_v1",eventHash,operator:"warehouse-audit",reason:"historical custody review"})]);
+  }
+  it("admits exact reviewed parked carrier proof only to a historical whole-source command",async()=>{
+    await allocation(); await parkReviewedCarrierEvidence();
+    const before=await snapshot();
+    const parked=(await pool.query("SELECT * FROM wms.carrier_dispatch_commands WHERE id=1200")).rows;
+    await expect(normalDispatch()).rejects.toMatchObject({code:"WMS_DISPATCH_CARRIER_PROOF_REQUIRED"});
+    const reviewed=await preview(); expect(await snapshot()).toEqual(before);
+    await execute(reviewed.reviewHash);
+    expect((await pool.query("SELECT * FROM wms.carrier_dispatch_commands WHERE id=1200")).rows).toEqual(parked);
+    expect((await pool.query("SELECT count(*)::int AS count FROM inventory.availability_claim_dispatch_receipts")).rows).toEqual([{count:1}]);
+  });
+  it.each([
+    ["unknown source","UPDATE wms.carrier_dispatch_commands SET source='other'"],
+    ["wrong policy","UPDATE wms.carrier_dispatch_commands SET result_evidence=result_evidence||'{\"reviewPolicy\":\"other\"}'::jsonb"],
+    ["wrong immutable event hash","UPDATE wms.carrier_tracking_events SET event_hash=repeat('b',64)"],
+    ["wrong operator","UPDATE wms.carrier_dispatch_commands SET created_by='other'"],
+    ["incomplete reason","UPDATE wms.carrier_dispatch_commands SET result_evidence=result_evidence||'{\"reason\":\"\"}'::jsonb"],
+    ["scheduled","UPDATE wms.carrier_dispatch_commands SET next_attempt_at=NOW()"],
+    ["leased","UPDATE wms.carrier_dispatch_commands SET lease_owner='worker'"],
+    ["prior attempted dispatch","UPDATE wms.carrier_dispatch_commands SET attempt_count=1"],
+    ["invalid succeeded state","UPDATE wms.carrier_dispatch_commands SET status='succeeded'"],
+  ])("rejects malformed reviewed parked evidence: %s",async(_name,patch)=>{
+    await allocation(); await parkReviewedCarrierEvidence(); await pool.query(patch);
+    const before=await snapshot();
+    await expect(preview()).rejects.toMatchObject({code:"WMS_DISPATCH_CARRIER_PROOF_REQUIRED"});
+    expect(await snapshot()).toEqual(before);
+  });
+  it("binds the complete parked review evidence into the historical review hash",async()=>{
+    await allocation(); await parkReviewedCarrierEvidence();
+    const reviewed=await preview();
+    await pool.query("UPDATE wms.carrier_dispatch_commands SET result_evidence=result_evidence||'{\"reason\":\"changed review\"}'::jsonb");
+    const before=await snapshot();
+    await expect(execute(reviewed.reviewHash)).rejects.toMatchObject({code:"CLAIM_DISPATCH_REVIEW_CHANGED"});
+    expect(await snapshot()).toEqual(before);
   });
   it("serializes a historical apply overlapping normal dispatch and replays the winning receipt", async () => {
     await allocation();

@@ -3,5 +3,5 @@
  */
 export * from "./infrastructure/inventory-cutover-demand-reader";
 export * from "./infrastructure/inventory-cutover-reconstruction.reader";
-export { WmsCanonicalClaimDispatchSourceOwner } from "./infrastructure/canonical-claim-dispatch-source";
+export { WmsCanonicalClaimDispatchSourceOwner, reviewedHistoricalCarrierCommandPredicate } from "./infrastructure/canonical-claim-dispatch-source";
 export { WmsOperationalShipmentSourceOwner } from "./infrastructure/operational-shipment-source";

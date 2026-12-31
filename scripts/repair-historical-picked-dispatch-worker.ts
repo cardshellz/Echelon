@@ -1,6 +1,6 @@
 /** Internal implementation of the reviewed historical dispatch CLI. */
 import type { Pool, PoolClient } from "pg";
-import { WmsCanonicalClaimDispatchSourceOwner } from "../server/modules/wms/cutover-and-dispatch.api";
+import { WmsCanonicalClaimDispatchSourceOwner, reviewedHistoricalCarrierCommandPredicate } from "../server/modules/wms/cutover-and-dispatch.api";
 import { PostgresCanonicalClaimInventoryRepository } from "../server/modules/inventory/canonical-claim-inventory.repository.api";
 import { PostgresCanonicalClaimDispatchRepository, type ReviewedCanonicalDispatchProof } from "../server/modules/inventory-planning/infrastructure/inventory-availability-dispatch.repository";
 import { PostgresCanonicalClaimDispatchSourceCommandResolver } from "../server/modules/inventory-planning/infrastructure/inventory-availability-dispatch-source-command.repository";
@@ -227,17 +227,16 @@ async function readDiscovery(pool: Pick<Pool, "connect">, limit: number) {
             WHEN source.qty<>item.quantity_shipped THEN 'split_or_partial_source'
             WHEN NOT EXISTS(SELECT 1 FROM wms.shipping_provider_labels label
               JOIN wms.carrier_dispatch_commands command ON command.shipping_provider_label_id=label.id
-              JOIN wms.carrier_tracking_events evt ON evt.id=command.carrier_tracking_event_id
-              JOIN wms.carrier_tracking_event_matches match ON match.carrier_tracking_event_id=evt.id AND match.shipping_provider_label_id=label.id
+              JOIN wms.carrier_tracking_events event ON event.id=command.carrier_tracking_event_id
+              JOIN wms.carrier_tracking_event_matches match ON match.carrier_tracking_event_id=event.id AND match.shipping_provider_label_id=label.id
                 AND match.match_status='matched'
               WHERE label.provider=package.provider AND label.provider_label_id=package.provider_physical_shipment_id
                 AND label.tracking_number=package.tracking_number AND label.label_status='active'
-                AND label.voided_at IS NULL AND label.label_direction='outbound' AND evt.dispatch_evidence='confirmed'
-                AND (command.status='succeeded' OR (command.status='review_required'
-                  AND command.last_error_code='CARRIER_DISPATCH_APPLICATION_FAILED' AND command.lease_owner IS NULL AND command.lease_expires_at IS NULL))
-                AND evt.normalized_tracking_number=label.normalized_tracking_number
+                AND label.voided_at IS NULL AND label.label_direction='outbound' AND event.dispatch_evidence='confirmed'
+                AND ${reviewedHistoricalCarrierCommandPredicate}
+                AND event.normalized_tracking_number=label.normalized_tracking_number
                 AND match.id=(SELECT latest.id FROM wms.carrier_tracking_event_matches latest
-                  WHERE latest.carrier_tracking_event_id=evt.id ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1))
+                  WHERE latest.carrier_tracking_event_id=event.id ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1))
               THEN 'no_current_carrier_proof'
             ELSE 'requires_exact_source_preview'
           END AS cohort

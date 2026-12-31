@@ -45,3 +45,17 @@ exact historical custody tool must separately prove and reconcile the
 legacy header, current physical allocation, previous receipts, original
 pick/lot/cost evidence, and no new publication effects. Do not run the
 ordinary carrier dispatch scheduler or forcibly requeue the parked command.
+
+## Exact historical whole-source custody admission
+
+The reviewed historical custody tool recognizes the parked command only when
+its exact immutable event is still the current matched carrier-possession
+event, the stored review policy and event hash match, actor/reason are
+present and bound to the command, and no attempt, lease, next-attempt time,
+or success exists. This is additional evidence, not scheduler eligibility.
+The exact reviewed event and evidence are included in the custody review
+hash; a changed review invalidates the hash. Normal dispatch and split-source
+partition proof do not gain this admission. The existing shipped-header,
+whole-source, terminal commerce, inventory lineage and publication-neutral
+checks still apply. A queued historical header remains ineligible until a
+separate WMS-owner projection proves the whole package.
