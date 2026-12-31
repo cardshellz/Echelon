@@ -46,7 +46,8 @@ const ownerFixture = `
     provider TEXT, provider_physical_shipment_id TEXT,tracking_number TEXT,status TEXT
   );
   CREATE TABLE wms.physical_shipment_items(id BIGINT PRIMARY KEY,physical_shipment_id BIGINT,wms_order_item_id INTEGER,product_variant_id INTEGER,
-    quantity_shipped INTEGER,shipment_item_purpose TEXT,replacement_for_order_item_id INTEGER,correction_for_physical_shipment_item_id INTEGER);
+    quantity_shipped INTEGER,shipment_item_purpose TEXT,replacement_for_order_item_id INTEGER,correction_for_physical_shipment_item_id INTEGER,label_replacement_source_item_id INTEGER);
+  CREATE TABLE wms.pick_corrections(id INTEGER PRIMARY KEY,order_item_id INTEGER,state TEXT);
   CREATE TABLE wms.physical_shipment_item_quantity_adjustments(id BIGINT PRIMARY KEY,physical_shipment_item_id BIGINT);
   CREATE TABLE wms.reconciliation_exceptions (id BIGINT PRIMARY KEY, classification TEXT NOT NULL);
 `;
@@ -97,7 +98,7 @@ databaseSuite.sequential("carrier tracking recovery PostgreSQL guarantees", () =
   beforeEach(async () => {
     await pool.query(`TRUNCATE wms.carrier_tracking_events, wms.shipping_provider_labels,
       wms.orders RESTART IDENTITY CASCADE;
-      TRUNCATE oms.shopify_label_void_work,oms.oms_orders,oms.oms_order_lines,wms.order_items,wms.physical_shipment_item_quantity_adjustments,wms.physical_shipment_items,wms.physical_shipments CASCADE;
+      TRUNCATE wms.pick_corrections,oms.shopify_label_void_work,oms.oms_orders,oms.oms_order_lines,wms.order_items,wms.physical_shipment_item_quantity_adjustments,wms.physical_shipment_items,wms.physical_shipments CASCADE;
       INSERT INTO wms.orders(id,order_number) VALUES (1, '#TRACKING-RECOVERY');
       INSERT INTO wms.outbound_shipments VALUES (1, 1, 'queued');`);
   });
@@ -330,6 +331,46 @@ databaseSuite.sequential("carrier tracking recovery PostgreSQL guarantees", () =
         { attempt_outcome: "retry_scheduled" }, { attempt_outcome: "succeeded" }]);
   });
 
+  it("does not spend attempts or call the dispatch provider while an exact current package has an unresolved correction; resumes after resolution", async () => {
+    const tracking="1ZTESTCORRECTIONWAITEXACT";
+    await seedLabel(tracking);
+    await service().service.pollShipStationLabels(25);
+    await pool.query(`INSERT INTO wms.order_items(id,order_id) VALUES(71,1);
+      INSERT INTO wms.physical_shipments(id,provider,provider_physical_shipment_id,tracking_number,status) VALUES(700,'shipstation','1ZTESTCORRECTIONWAITEXACT','1ZTESTCORRECTIONWAITEXACT','shipped');
+      INSERT INTO wms.physical_shipment_items(id,physical_shipment_id,wms_order_item_id,quantity_shipped,shipment_item_purpose) VALUES(701,700,71,1,'customer_fulfillment');
+      INSERT INTO wms.pick_corrections VALUES(1,71,'picking_required');`);
+    let at=new Date(now);
+    const confirmDispatch=vi.fn().mockRejectedValueOnce(new CarrierDispatchAuthorityError("PICK_CORRECTION_REQUIRED","Waiting",{retryable:true}))
+      .mockResolvedValue({processed:true,evidence:{corrected:true}});
+    const runner=new CarrierTrackingService({repository,clock:{now:()=>new Date(at)},logger:{info:vi.fn(),warn:vi.fn(),error:vi.fn()},
+      dispatchLeaseOwner:"exact-correction-worker",dispatchAuthority:{confirmDispatch}});
+    expect(await runner.dispatchConfirmedPackages(25)).toMatchObject({dispatchCommandsRetryScheduled:1});
+    const before=(await pool.query("SELECT * FROM wms.carrier_dispatch_commands")).rows;
+    for(let i=1;i<=5;i++){at=later(i*300000);expect(await runner.dispatchConfirmedPackages(25)).toMatchObject({dispatchCommandsClaimed:0});}
+    expect(confirmDispatch).toHaveBeenCalledTimes(1);
+    expect((await pool.query("SELECT * FROM wms.carrier_dispatch_commands")).rows).toEqual(before);
+    expect((await pool.query("SELECT count(*)::int FROM wms.carrier_dispatch_attempts")).rows).toEqual([{count:1}]);
+    await pool.query("UPDATE wms.pick_corrections SET state='resolved'");
+    expect(await runner.dispatchConfirmedPackages(25)).toMatchObject({dispatchCommandsSucceeded:1});
+    expect(await runner.dispatchConfirmedPackages(25)).toMatchObject({dispatchCommandsClaimed:0});
+    expect(confirmDispatch).toHaveBeenCalledTimes(2);
+  });
+  it.each(["different provider identity","different line","voided label","ambiguous physical identity","adjusted item","replacement item"])("does not defer retry based on %s",async(kind)=>{
+    const tracking="1ZTESTCORRECTIONWAITUNPROVEN";await seedLabel(tracking);await service().service.pollShipStationLabels(25);
+    await pool.query(`INSERT INTO wms.order_items(id,order_id) VALUES(71,1),(72,1);
+      INSERT INTO wms.physical_shipments(id,provider,provider_physical_shipment_id,tracking_number,status) VALUES(700,'shipstation','1ZTESTCORRECTIONWAITUNPROVEN','1ZTESTCORRECTIONWAITUNPROVEN','shipped');
+      INSERT INTO wms.physical_shipment_items(id,physical_shipment_id,wms_order_item_id,quantity_shipped,shipment_item_purpose) VALUES(701,700,71,1,'customer_fulfillment');
+      INSERT INTO wms.pick_corrections VALUES(1,71,'picking_required');
+      UPDATE wms.carrier_dispatch_commands SET status='retry_scheduled',last_error_code='PICK_CORRECTION_REQUIRED',next_attempt_at='2026-09-20T11:00:00Z';`);
+    if(kind==="different provider identity")await pool.query("UPDATE wms.physical_shipments SET provider_physical_shipment_id='other'");
+    if(kind==="different line")await pool.query("UPDATE wms.pick_corrections SET order_item_id=72");
+    if(kind==="voided label")await pool.query("UPDATE wms.shipping_provider_labels SET label_status='voided',voided_at=NOW()");
+    if(kind==="ambiguous physical identity")await pool.query("INSERT INTO wms.physical_shipments SELECT 702,shipment_request_id,shipping_engine_order_id,provider,provider_physical_shipment_id,tracking_number,status FROM wms.physical_shipments WHERE id=700");
+    if(kind==="adjusted item")await pool.query("INSERT INTO wms.physical_shipment_item_quantity_adjustments VALUES(1,701)");
+    if(kind==="replacement item")await pool.query("UPDATE wms.physical_shipment_items SET replacement_for_order_item_id=71");
+    const claims=await repository.claimDispatchCommands(25,now,"worker",later(60000));
+    expect(claims).toHaveLength(1);
+  });
   it("reclaims an expired lease, rejects the stale worker and idempotently finalizes the current attempt", async () => {
     await seedLabel("1ZTEST000000000003");
     await repository.prepareLabelTrackingPolls(25, now);

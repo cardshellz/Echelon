@@ -1,4 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
+import { exactCarrierPickCorrectionWaitPredicate } from "../../wms/carrier-dispatch-correction-read.api";
 import { retainShippingPackageDimensionsMetadata } from "../domain/package-dimensions.domain";
 
 import {
@@ -2901,6 +2902,11 @@ export function createDrizzleCarrierTrackingRepository(db: any): CarrierTracking
              OR (
                command.status = 'retry_scheduled'
                AND command.next_attempt_at <= ${asOf}
+               -- A confirmed human-owned blocker is not retryable transport
+               -- work. Leave its durable command and attempt history intact;
+               -- the next ordinary sweep will claim it after resolution.
+               AND NOT (command.last_error_code IS NOT DISTINCT FROM 'PICK_CORRECTION_REQUIRED'
+                 AND ${sql.raw(exactCarrierPickCorrectionWaitPredicate)})
              )
              OR (
                command.status = 'processing'

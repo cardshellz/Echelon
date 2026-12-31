@@ -12,6 +12,7 @@ import {
   type ProjectedControlTowerWorkItem,
 } from "../domain/control-tower-v2.domain";
 import { EBAY_TRACKING_CONFLICT_RULE } from "../../oms/operations-observability.api";
+import { exactCarrierPickCorrectionWaitPredicate } from "../../wms/carrier-dispatch-correction-read.api";
 
 const CHANNEL_PUSH_PENDING_THRESHOLD_MINUTES = 15;
 // Link reconciliation runs every five minutes. Allow multiple sweeps so a
@@ -953,6 +954,12 @@ const CARRIER_EVIDENCE_CONTENT: Record<string, {
     action: "Open the linked order and review the dispatch command error. Correct the underlying package lineage or provider identity before explicitly requeueing the command.",
     severity: "blocker",
   },
+  carrier_dispatch_picker_correction_wait: {
+    title: "Confirmed carrier dispatch is waiting for a corrective pick",
+    expected: "Resolve the exact warehouse pick discrepancy before retrying carrier dispatch; the scheduler resumes automatically.",
+    action: "Open the linked warehouse order and resolve the corrective pick using original bin, lot and shipment evidence. Do not requeue the carrier command manually.",
+    severity: "high",
+  },
   carrier_dispatch_retry_overdue: {
     title: "Confirmed carrier dispatch retry is overdue",
     expected: "A transient carrier-dispatch failure must be reclaimed and retried within the bounded dispatch retry window.",
@@ -1599,7 +1606,11 @@ export const carrierTrackingSource: ControlTowerSourceAdapter<Record<string, unk
 
         SELECT
           'dispatch:' || command.id || ':retry_overdue' AS source_key,
-          'carrier_dispatch_retry_overdue' AS issue_code,
+          CASE WHEN command.status='retry_scheduled'
+            AND command.last_error_code='PICK_CORRECTION_REQUIRED'
+            AND ${exactCarrierPickCorrectionWaitPredicate}
+            THEN 'carrier_dispatch_picker_correction_wait'
+            ELSE 'carrier_dispatch_retry_overdue' END AS issue_code,
           label.id AS label_id,
           command.carrier_tracking_event_id AS event_id,
           NULL::bigint AS receipt_id,
@@ -1623,8 +1634,9 @@ export const carrierTrackingSource: ControlTowerSourceAdapter<Record<string, unk
           ON label.id = command.shipping_provider_label_id
         WHERE (
             command.status = 'retry_scheduled'
-            AND command.next_attempt_at
+            AND (command.next_attempt_at
               <= $1::timestamptz - ($2::integer * INTERVAL '1 minute')
+              OR (command.last_error_code='PICK_CORRECTION_REQUIRED' AND ${exactCarrierPickCorrectionWaitPredicate}))
           )
           OR (
             command.status = 'processing'

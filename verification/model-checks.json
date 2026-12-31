@@ -666,6 +666,23 @@
       "configuration": "verification/publication-drift/drift-ack-is-verified.cfg",
       "expected": "violation",
       "invariant": "VerifiedHasExactReadback"
+    },
+    {
+      "model": "verification/carrier-correction-wait/CarrierCorrectionWait.tla",
+      "configuration": "verification/carrier-correction-wait/CarrierCorrectionWait.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/carrier-correction-wait/CarrierCorrectionWait.tla",
+      "configuration": "verification/carrier-correction-wait/ignore-wait.cfg",
+      "expected": "violation",
+      "invariant": "NoRepeatedBlockedWork"
+    },
+    {
+      "model": "verification/carrier-correction-wait/CarrierCorrectionWait.tla",
+      "configuration": "verification/carrier-correction-wait/never-resume.cfg",
+      "expected": "violation",
+      "invariant": "NoLostEligibleWork"
     }
   ]
 }

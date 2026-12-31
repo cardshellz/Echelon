@@ -304,6 +304,8 @@ describe("Control Tower V2 domain", () => {
     expect(queryText).toContain("carrier_tracking_hydration_review");
     expect(queryText).toContain("carrier_dispatch_command_review");
     expect(queryText).toContain("carrier_dispatch_retry_overdue");
+    expect(queryText).toContain("carrier_dispatch_picker_correction_wait");
+    expect(queryText).toContain("correction.state<>'resolved'");
     expect(queryText).toContain("acceptance_subscription.activated_at");
     expect(queryText).toContain("acceptance_poll.created_at");
     expect(queryText).toContain("latest_confirmed_label_event");
@@ -499,6 +501,17 @@ describe("Control Tower V2 domain", () => {
     expect(item.actualState).toContain("CARRIER_DISPATCH_PACKAGE_NOT_RESOLVED");
   });
 
+  it("shows an exact human correction wait as such rather than an overdue transport retry", () => {
+    const item=carrierTrackingSource.projectRow({
+      source_key:"dispatch:701:retry_overdue",issue_code:"carrier_dispatch_picker_correction_wait",label_id:12,event_id:101,receipt_id:null,
+      provider:"shipstation",provider_label_id:"442000003",tracking_number:"1Z999AA10123456785",label_status:"active",link_count:1,
+      wms_order_id:204901,order_number:"#60002",order_numbers:["#60002"],provider_status_code:null,
+      canonical_status:"dispatch_command_retry_scheduled",dispatch_evidence:"confirmed",match_status:"retry_scheduled",reason_code:"PICK_CORRECTION_REQUIRED",
+      first_seen_at:"2026-07-20T11:00:00.000Z",last_seen_at:"2026-07-20T11:05:00.000Z"
+    },new Date("2026-07-20T12:00:00.000Z"));
+    expect(item).toMatchObject({code:"carrier_dispatch_picker_correction_wait",entityType:"carrier_dispatch_command",entityId:"701",severity:"high",urgency:"normal",ownerTeam:"Warehouse"});
+    expect(item.recommendedAction).toContain("Do not requeue");
+  });
   it("projects an overdue carrier acceptance scan as a shipping exception", () => {
     const item = carrierTrackingSource.projectRow({
       source_key: "label:10:acceptance_overdue",

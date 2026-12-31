@@ -40,9 +40,11 @@ jobs:
           java-version: '21'
       - name: Verify complete source manifest
         run: node scripts/verification/run-bounded-models.mjs --check-manifest
+      # Publisher release v1.8.0, asset 975008454; published 2026-12-31.
+      # Keep the fixed digest check and fail closed if the release asset changes.
       - name: Fetch the verified TLC release asset
         env:
-          TLC_SHA256: 146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89
+          TLC_SHA256: 649f217632db06cd5ae2f6e4fc82a0ea0872e6471f7b6b59fe19a3e02db5abdf
         run: |
           mkdir -p "$RUNNER_TEMP/echelon-tlc"
           curl --fail --location --silent --show-error --max-time 90 \
@@ -51,7 +53,7 @@ jobs:
           printf '%s  %s\n' "$TLC_SHA256" "$RUNNER_TEMP/echelon-tlc/tla2tools.jar" | sha256sum --check
       - name: Execute the declared bounded verification suite
         env:
-          TLC_SHA256: 146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89
+          TLC_SHA256: 649f217632db06cd5ae2f6e4fc82a0ea0872e6471f7b6b59fe19a3e02db5abdf
         run: |
           node scripts/verification/run-bounded-models.mjs \
             --jar "$RUNNER_TEMP/echelon-tlc/tla2tools.jar" --expected-sha256 "$TLC_SHA256" \
