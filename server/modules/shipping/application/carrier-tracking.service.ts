@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { canonicalJson } from "@shared/utils/canonical-json";
 import {
   CARRIER_TRACKING_PARSER_VERSION,
   CarrierTrackingPayloadError,
@@ -7,6 +9,7 @@ import {
   resolveCarrierTrackingMatch,
   type CarrierDispatchEvidence,
   type CarrierTrackingMatchStatus,
+  type CarrierTrackingMatchResolution,
   type NormalizedCarrierTrackingEvent,
   type VerifiedCarrierWebhookReceipt,
   type NormalizedShippingProviderLabelObservation,
@@ -14,6 +17,7 @@ import {
 import { shippingPackageDimensionObservationSchema } from "@shared/shipping/package-dimensions";
 import type {
   CarrierTrackingRepository,
+  CarrierTrackingTransaction,
   ClaimedCarrierTrackingLabelPoll,
   ClaimedCarrierTrackingWebhookHydration,
   ClaimedCarrierTrackingSubscription,
@@ -39,11 +43,30 @@ import {
   ShipStationTrackingEventsError,
   trackingEventsErrorEvidence,
   type ShipStationLabelTrackingRequest,
+  type ShipStationLabelTrackingIdentity,
   type ShipStationTrackingEventsClient,
   type ShipStationTrackingIdentity,
   type ShipStationTrackingHydrationRequest,
 } from "../infrastructure/shipstation-tracking-events.client";
 
+export interface HistoricalCarrierEvidenceReviewInput extends ShipStationLabelTrackingIdentity {
+  shippingProviderLabelId: number;
+  operator: string;
+  reason: string;
+}
+
+function historicalEvidenceError(code: string, message: string): never {
+  throw Object.assign(new Error(message),{code});
+}
+
+function historicalEvidenceReviewHash(input: HistoricalCarrierEvidenceReviewInput,
+  event: NormalizedCarrierTrackingEvent, resolution: CarrierTrackingMatchResolution): string {
+  return createHash("sha256").update(canonicalJson({
+    contract:"historical_carrier_evidence_review_v1",shippingProviderLabelId:input.shippingProviderLabelId,
+    providerLabelId:event.providerLabelId,eventHash:event.eventHash,matchAttemptHash:resolution.attemptHash,
+    operator:input.operator,reason:input.reason,
+  })).digest("hex");
+}
 type CarrierTrackingMatchInput =
   | { source: "new"; event: NormalizedCarrierTrackingEvent }
   | { source: "stored"; event: StoredCarrierTrackingReconciliationEvent };
@@ -330,6 +353,69 @@ export class CarrierTrackingService implements ShippingProviderLabelObserver {
     return result;
   }
 
+  /** GET only; no event, match, command, shipment or inventory mutation. */
+  async previewHistoricalCarrierEvidence(raw: HistoricalCarrierEvidenceReviewInput) {
+    const {input,event}=await this.loadHistoricalEvidence(raw);
+    return this.dependencies.repository.transaction(async tx=>{
+      const resolution=await this.requireHistoricalEvidenceMatch(tx,input,event);
+      return {status:"ready" as const,shippingProviderLabelId:input.shippingProviderLabelId,
+        providerLabelId:event.providerLabelId,eventHash:event.eventHash,providerStatusCode:event.providerStatusCode,
+        dispatchEvidence:event.dispatchEvidence,reviewHash:historicalEvidenceReviewHash(input,event,resolution)};
+    },"preview");
+  }
+
+  /** Stage only immutable provider evidence and a parked review command.
+   * Unlike normal hydrate(), no dispatch is enqueued. The explicit hash and
+   * current fully-shipped scope are rechecked before the transaction commits. */
+  async captureReviewedHistoricalCarrierEvidence(raw: HistoricalCarrierEvidenceReviewInput, expectedReviewHash: string) {
+    if(!/^[a-f0-9]{64}$/.test(expectedReviewHash)) historicalEvidenceError("HISTORICAL_CARRIER_EVIDENCE_REVIEW_REQUIRED","Exact reviewed evidence hash required");
+    const {input,event}=await this.loadHistoricalEvidence(raw);
+    return this.dependencies.repository.transaction(async tx=>{
+      await tx.acquireTrackingLock(event.provider,event.normalizedTrackingNumber);
+      const resolution=await this.requireHistoricalEvidenceMatch(tx,input,event);
+      if(historicalEvidenceReviewHash(input,event,resolution)!==expectedReviewHash){
+        historicalEvidenceError("HISTORICAL_CARRIER_EVIDENCE_CHANGED","Historical carrier observation or match changed since preview");
+      }
+      if(!tx.holdHistoricalDispatchCommand) historicalEvidenceError("HISTORICAL_CARRIER_EVIDENCE_REVIEW_REQUIRED","Historical evidence hold owner unavailable");
+      const stored=await tx.insertOrGetEvent(event);
+      const now=this.dependencies.clock.now();
+      const match=await tx.appendMatchAttempt(stored.id,resolution,input.shippingProviderLabelId,now);
+      if(match.shippingProviderLabelId!==input.shippingProviderLabelId) historicalEvidenceError("HISTORICAL_CARRIER_EVIDENCE_CHANGED","Exact matched label changed");
+      await tx.markEventReconciled(stored.id,match.id,resolution,now);
+      const command=await tx.holdHistoricalDispatchCommand(stored.id,input.shippingProviderLabelId,
+        event.eventOccurredAt??event.receivedAt,now,{eventHash:event.eventHash,operator:input.operator,reason:input.reason});
+      if(command.status!=="review_required") historicalEvidenceError("HISTORICAL_CARRIER_COMMAND_CONFLICT","Historical evidence cannot schedule dispatch");
+      return {status:"review_held" as const,shippingProviderLabelId:input.shippingProviderLabelId,
+        eventId:stored.id,eventInserted:stored.inserted,matchId:match.id,commandId:command.id,commandInserted:command.inserted,
+        eventHash:event.eventHash,reviewHash:expectedReviewHash};
+    },"apply");
+  }
+
+  private async loadHistoricalEvidence(raw: HistoricalCarrierEvidenceReviewInput) {
+    const input={...raw,operator:requiredAuditText(raw.operator,"operator"),reason:requiredAuditText(raw.reason,"reason")};
+    if(!Number.isSafeInteger(input.shippingProviderLabelId)||input.shippingProviderLabelId<=0||input.operator.length>200){
+      historicalEvidenceError("HISTORICAL_CARRIER_EVIDENCE_REVIEW_REQUIRED","Exact local label and bounded operator required");
+    }
+    const client=this.dependencies.trackingEventsClient;
+    if(!client?.isConfigured()||!client.getLabelTrackingSnapshot) historicalEvidenceError("HISTORICAL_CARRIER_EVIDENCE_UNAVAILABLE","Exact label tracking client unavailable");
+    const request=createShipStationLabelTrackingRequest(input);
+    const snapshot=await client.getLabelTrackingSnapshot(request);
+    const event=normalizeTrackingSnapshot(snapshot.payload,request,this.dependencies.clock.now());
+    if(event.dispatchEvidence!=="confirmed") historicalEvidenceError("HISTORICAL_CARRIER_EVIDENCE_UNPROVEN","Confirmed carrier possession required");
+    return {input,event};
+  }
+
+  private async requireHistoricalEvidenceMatch(tx:CarrierTrackingTransaction,input:HistoricalCarrierEvidenceReviewInput,event:NormalizedCarrierTrackingEvent) {
+    if(!tx.assertHistoricalCarrierEvidenceScope) historicalEvidenceError("HISTORICAL_CARRIER_EVIDENCE_REVIEW_REQUIRED","Historical evidence scope owner unavailable");
+    const resolution=resolveCarrierTrackingMatch(await tx.findMatchCandidates(event));
+    const selected=resolution.selectedCandidate;
+    if(resolution.status!=="matched"||!selected||selected.shippingProviderLabelId!==input.shippingProviderLabelId||
+      selected.labelStatus!=="active"||selected.labelDirection!=="outbound"||selected.statusOnly===true||selected.linkCount<=0) {
+      historicalEvidenceError("HISTORICAL_CARRIER_EVIDENCE_UNPROVEN","An exact active linked outbound label match is required");
+    }
+    await tx.assertHistoricalCarrierEvidenceScope(input.shippingProviderLabelId);
+    return resolution;
+  }
   async ingestShipStationWebhook(
     rawPayload: unknown,
     receipt: VerifiedCarrierWebhookReceipt,

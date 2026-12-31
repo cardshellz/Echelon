@@ -29,6 +29,7 @@ export {
   makeCarrierTrackingLogger,
   systemCarrierTrackingClock,
   type CarrierTrackingIngestResult,
+  type HistoricalCarrierEvidenceReviewInput,
   type CarrierTrackingSubscriptionSweepResult,
   type CarrierTrackingWebhookReplayContext,
   type ShippingProviderLabelObserver,

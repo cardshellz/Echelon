@@ -311,7 +311,18 @@ export interface StoredCarrierTrackingWebhookHydrationAttempt {
   parseAttemptInserted: boolean;
 }
 
+export interface HistoricalCarrierEvidenceHold {
+  eventHash: string;
+  operator: string;
+  reason: string;
+}
+
 export interface CarrierTrackingTransaction {
+  /** Historical-only evidence staging must never reserve a dispatch command
+   * for a label that still belongs to current warehouse/commercial work. */
+  assertHistoricalCarrierEvidenceScope?(shippingProviderLabelId: number): Promise<void>;
+  holdHistoricalDispatchCommand?(eventId: number, shippingProviderLabelId: number,
+    dispatchOccurredAt: Date, createdAt: Date, review: HistoricalCarrierEvidenceHold): Promise<StoredCarrierDispatchCommand>;
   acquireTrackingLock(provider: string, normalizedTrackingNumber: string): Promise<void>;
   insertOrGetEvent(event: NormalizedCarrierTrackingEvent): Promise<StoredCarrierTrackingEvent>;
   findMatchCandidates(event: Pick<
@@ -436,7 +447,7 @@ export interface CarrierTrackingRepository {
   finalizeDispatchAttempt(
     input: FinalizeCarrierDispatchAttemptInput,
   ): Promise<StoredCarrierDispatchAttempt>;
-  transaction<T>(work: (tx: CarrierTrackingTransaction) => Promise<T>): Promise<T>;
+  transaction<T>(work: (tx: CarrierTrackingTransaction) => Promise<T>, historicalReview?: "preview" | "apply"): Promise<T>;
 }
 
 type QueryRows = { rows?: Record<string, unknown>[] };
@@ -3112,8 +3123,13 @@ export function createDrizzleCarrierTrackingRepository(db: any): CarrierTracking
       return resultRows(result).map(reconciliationEventFromRow);
     },
 
-    async transaction<T>(work: (tx: CarrierTrackingTransaction) => Promise<T>): Promise<T> {
-      return db.transaction(async (databaseTx: any) => {
+    async transaction<T>(work: (tx: CarrierTrackingTransaction) => Promise<T>, historicalReview?: "preview" | "apply"): Promise<T> {
+      const run = async (databaseTx: any) => {
+        if (historicalReview) {
+          await databaseTx.execute(sql.raw(historicalReview==="preview"
+            ? "SET LOCAL statement_timeout='5s'" : "SET LOCAL statement_timeout='30s'"));
+          await databaseTx.execute(sql.raw("SET LOCAL lock_timeout='500ms'"));
+        }
         const tx: CarrierTrackingTransaction = {
           async acquireTrackingLock(provider, normalizedTrackingNumber) {
             const lockKey = `carrier_tracking:${provider}:${normalizedTrackingNumber}`;
@@ -3288,6 +3304,115 @@ export function createDrizzleCarrierTrackingRepository(db: any): CarrierTracking
               });
           },
 
+          async assertHistoricalCarrierEvidenceScope(shippingProviderLabelId) {
+            const result = await databaseTx.execute(sql`
+              WITH label AS MATERIALIZED (
+                SELECT provider,provider_label_id,tracking_number
+                FROM wms.shipping_provider_labels WHERE id=${shippingProviderLabelId}
+                  AND provider='shipstation' AND label_status='active' AND label_direction='outbound'
+                  AND voided_at IS NULL
+              ), package AS MATERIALIZED (
+                SELECT p.id,p.shipment_request_id,p.shipping_engine_order_id FROM wms.physical_shipments p JOIN label l
+                  ON p.provider=l.provider AND p.provider_physical_shipment_id=l.provider_label_id
+                  AND p.tracking_number=l.tracking_number WHERE p.status='shipped'
+                ${historicalReview==="apply" ? sql`FOR SHARE OF p` : sql``}
+              ), package_lines AS MATERIALIZED (
+                SELECT pi.id,pi.quantity_shipped,pi.shipment_item_purpose,
+                  pi.replacement_for_order_item_id,pi.correction_for_physical_shipment_item_id,
+                  i.order_id,i.quantity,i.picked_quantity,i.fulfilled_quantity,
+                  i.status AS item_status,i.on_hold AS item_hold,o.warehouse_status,o.on_hold AS order_hold,
+                  o.order_edit_operation_id,o.cancelled_at,
+                  ol.fulfillment_status AS line_fulfillment,ol.cancelled_quantity,ol.refunded_quantity,
+                  om.fulfillment_status AS oms_fulfillment,om.status AS oms_status,om.financial_status,
+                  om.cancelled_at AS oms_cancelled_at,om.refunded_at AS oms_refunded_at,
+                  EXISTS(SELECT 1 FROM wms.physical_shipment_item_quantity_adjustments adj WHERE adj.physical_shipment_item_id=pi.id) AS adjusted,
+                  EXISTS(SELECT 1 FROM oms.shopify_label_void_work v WHERE v.physical_shipment_id=p.id AND v.oms_order_id=om.id) AS void_work
+                FROM package p JOIN wms.physical_shipment_items pi ON pi.physical_shipment_id=p.id
+                JOIN wms.order_items i ON i.id=pi.wms_order_item_id
+                JOIN wms.orders o ON o.id=i.order_id
+                JOIN oms.oms_order_lines ol ON ol.id=i.oms_order_line_id AND ol.product_variant_id=pi.product_variant_id
+                JOIN oms.oms_orders om ON om.id=ol.order_id AND o.oms_fulfillment_order_id=om.id::text
+                ${historicalReview==="apply" ? sql`FOR SHARE OF pi,i,o,ol,om` : sql``}
+              ), related AS MATERIALIZED (
+                SELECT COALESCE(direct_request.wms_order_id,engine_request.wms_order_id,physical_request.wms_order_id,legacy.order_id) AS order_id,
+                  EXISTS(SELECT 1 FROM package p WHERE link.physical_shipment_id=p.id OR link.shipment_request_id=p.shipment_request_id
+                    OR link.shipping_engine_order_id=p.shipping_engine_order_id) AS exact_package_link
+                FROM wms.shipping_provider_label_links link
+                LEFT JOIN wms.shipment_requests direct_request ON direct_request.id=link.shipment_request_id
+                LEFT JOIN wms.shipping_engine_orders engine_order ON engine_order.id=link.shipping_engine_order_id
+                LEFT JOIN wms.shipment_requests engine_request ON engine_request.id=engine_order.shipment_request_id
+                LEFT JOIN wms.physical_shipments phys ON phys.id=link.physical_shipment_id
+                LEFT JOIN wms.shipment_requests physical_request ON physical_request.id=phys.shipment_request_id
+                LEFT JOIN wms.outbound_shipments legacy ON legacy.id=link.legacy_wms_shipment_id
+                WHERE link.shipping_provider_label_id=${shippingProviderLabelId}
+              )
+              SELECT (SELECT count(*) FROM package)=1
+                AND (SELECT count(*) FROM package_lines)>0
+                AND (SELECT count(*) FROM package_lines)=(SELECT count(*) FROM package p JOIN wms.physical_shipment_items pi ON pi.physical_shipment_id=p.id)
+                AND NOT EXISTS (SELECT 1 FROM package_lines x WHERE NOT COALESCE(
+                  x.quantity_shipped=x.quantity AND x.quantity>0 AND x.fulfilled_quantity=x.quantity
+                  AND x.picked_quantity=x.quantity AND x.item_status='completed'
+                  AND NOT x.item_hold AND x.order_hold=0 AND x.order_edit_operation_id IS NULL
+                  AND x.cancelled_at IS NULL AND x.warehouse_status IN ('shipped','completed')
+                  AND x.shipment_item_purpose='customer_fulfillment'
+                  AND x.replacement_for_order_item_id IS NULL AND x.correction_for_physical_shipment_item_id IS NULL
+                  AND x.line_fulfillment='fulfilled' AND x.oms_fulfillment='fulfilled'
+                  AND x.oms_status NOT IN ('cancelled','refunded') AND x.financial_status NOT IN ('refunded','voided') AND x.oms_cancelled_at IS NULL AND x.oms_refunded_at IS NULL AND NOT x.adjusted AND NOT x.void_work
+                  AND x.cancelled_quantity=0 AND x.refunded_quantity=0,false))
+                AND EXISTS(SELECT 1 FROM related)
+                AND NOT EXISTS(SELECT 1 FROM related WHERE
+                  (order_id IS NOT NULL AND order_id NOT IN (SELECT order_id FROM package_lines))
+                  OR (order_id IS NULL AND NOT exact_package_link))
+                AS eligible
+            `);
+            if (resultRows(result)[0]?.eligible !== true) throw Object.assign(
+              new Error("Historical carrier evidence requires complete, picked, shipped physical and commercial custody for every linked order."),
+              {code:"HISTORICAL_CARRIER_EVIDENCE_SCOPE_UNPROVEN"},
+            );
+          },
+
+          async holdHistoricalDispatchCommand(eventId, shippingProviderLabelId, dispatchOccurredAt, createdAt, review) {
+            if(historicalReview!=="apply"||!(/^[a-f0-9]{64}$/.test(review.eventHash))||!review.operator.trim()||!review.reason.trim()){
+              throw Object.assign(new Error("Explicit reviewed historical apply transaction required"),{code:"HISTORICAL_CARRIER_EVIDENCE_REVIEW_REQUIRED"});
+            }
+            // Insert a non-leasable review command only. It is not carrier
+            // success and cannot interfere with an existing normal command.
+            const evidence = await databaseTx.execute(sql`
+              SELECT label.id FROM wms.shipping_provider_labels label
+              JOIN wms.carrier_tracking_events event ON event.id=${eventId}
+              JOIN wms.carrier_tracking_event_matches matched ON matched.carrier_tracking_event_id=event.id
+                AND matched.shipping_provider_label_id=label.id AND matched.match_status='matched'
+              WHERE label.id=${shippingProviderLabelId} AND label.provider='shipstation'
+                AND label.label_status='active' AND label.label_direction='outbound' AND label.voided_at IS NULL
+                AND event.dispatch_evidence='confirmed' AND event.event_hash=${review.eventHash}
+                AND event.normalized_tracking_number=label.normalized_tracking_number
+                AND matched.id=(SELECT latest.id FROM wms.carrier_tracking_event_matches latest
+                  WHERE latest.carrier_tracking_event_id=event.id ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1)
+              FOR UPDATE OF label,event
+            `);
+            if (resultRows(evidence).length!==1) throw Object.assign(new Error("Reviewed carrier evidence changed"),{code:"HISTORICAL_CARRIER_EVIDENCE_CHANGED"});
+            await tx.assertHistoricalCarrierEvidenceScope!(shippingProviderLabelId);
+            const inserted=await databaseTx.insert(carrierDispatchCommands).values({
+              shippingProviderLabelId,carrierTrackingEventId:eventId,
+              commandKey:`carrier-dispatch:shipping-provider-label:${shippingProviderLabelId}`,
+              source:"reviewed_historical_tracking",createdBy:review.operator,
+              status:"review_required",dispatchOccurredAt,createdAt,updatedAt:createdAt,
+              lastErrorCode:"HISTORICAL_CUSTODY_EVIDENCE_ONLY",
+              lastErrorMessage:"Confirmed historical carrier evidence is held for exact custody reconciliation, not automatic dispatch.",
+              resultEvidence:{reviewPolicy:"historical_custody_evidence_v1",eventHash:review.eventHash,operator:review.operator,reason:review.reason},
+            }).onConflictDoNothing({target:carrierDispatchCommands.shippingProviderLabelId})
+              .returning({id:carrierDispatchCommands.id,status:carrierDispatchCommands.status});
+            if(inserted[0]) return {id:requiredId(inserted[0].id,"carrier_dispatch_command_id"),inserted:true,status:requiredString(inserted[0].status,"carrier_dispatch_status")};
+            const existing=await databaseTx.select({id:carrierDispatchCommands.id,status:carrierDispatchCommands.status,
+              eventId:carrierDispatchCommands.carrierTrackingEventId,code:carrierDispatchCommands.lastErrorCode,result:carrierDispatchCommands.resultEvidence})
+              .from(carrierDispatchCommands).where(eq(carrierDispatchCommands.shippingProviderLabelId,shippingProviderLabelId)).limit(1);
+            const row=existing[0];const prior=row?.result as {eventHash?:string;operator?:string;reason?:string}|undefined;
+            if(!row||row.status!=="review_required"||row.code!=="HISTORICAL_CUSTODY_EVIDENCE_ONLY"||Number(row.eventId)!==eventId
+              ||prior?.eventHash!==review.eventHash||prior?.operator!==review.operator||prior?.reason!==review.reason) {
+              throw Object.assign(new Error("A different carrier dispatch command already owns this label"),{code:"HISTORICAL_CARRIER_COMMAND_CONFLICT"});
+            }
+            return {id:requiredId(row.id,"carrier_dispatch_command_id"),inserted:false,status:requiredString(row.status,"carrier_dispatch_status")};
+          },
           async enqueueDispatchCommand(
             eventId,
             shippingProviderLabelId,
@@ -3359,7 +3484,11 @@ export function createDrizzleCarrierTrackingRepository(db: any): CarrierTracking
           },
         };
         return work(tx);
-      });
+      };
+      return historicalReview ? db.transaction(run, {
+        isolationLevel: historicalReview==="preview" ? "repeatable read" : "serializable",
+        accessMode: historicalReview==="preview" ? "read only" : "read write",
+      }) : db.transaction(run);
     },
   };
 }
