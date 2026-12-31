@@ -696,6 +696,46 @@
             }
           ],
           "remainingProof": "Verify actual deployed exact source previews and independently check only separately approved historical custody settlements; no forced corrective pick, carrier retry or provider action."
+        },
+        {
+          "invariant": "Explicit custody-only settlement of a historical split member requires complete current shipped physical and commercial partition coverage, exact remaining picked conservation and a fresh reviewed hash; every immutable source posts once without changing channel exposure.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/inventory-availability-dispatch-source-command.integration.test.ts",
+              "caseName": "settles an exact fully shipped partition member at a time with conservation and real publication fence"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/inventory-availability-dispatch-source-command.integration.test.ts",
+              "caseName": "previews a selected child against the complete unposted partition without changing inventory or carrier commands"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/historical-partition-member/HistoricalPartitionMember.tla",
+              "configuration": "verification/historical-partition-member/HistoricalPartitionMember.cfg",
+              "caseName": "ExactCoverage"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/historical-partition-member/HistoricalPartitionMember.tla",
+              "configuration": "verification/historical-partition-member/HistoricalPartitionMember.cfg",
+              "caseName": "FreshReview"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/historical-partition-member/HistoricalPartitionMember.tla",
+              "configuration": "verification/historical-partition-member/HistoricalPartitionMember.cfg",
+              "caseName": "NoDuplicateReceipt"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/historical-partition-member/HistoricalPartitionMember.tla",
+              "configuration": "verification/historical-partition-member/HistoricalPartitionMember.cfg",
+              "caseName": "NoExposureChange"
+            }
+          ],
+          "remainingProof": "Read-only exact deployed previews of complete shipped partitions; separately authorize each bounded historical repair and verify every receipt, picked conservation, and unchanged exposure. Queued/held, returned, adjusted, ambiguous partitions remain separate."
         }
       ]
     },

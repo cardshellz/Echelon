@@ -33,12 +33,14 @@ export async function readSourceRequest(client: PoolClient, flags: Flags) {
  * transaction. No new provider actions or correction replays are authorized.
  */
 export function createHistoricalDispatchProof(owner: WmsCanonicalClaimDispatchSourceOwner,
-  inventory: PostgresCanonicalClaimInventoryRepository, custodyOnly = false): ReviewedCanonicalDispatchProof {
+  inventory: PostgresCanonicalClaimInventoryRepository, custodyOnly = false, partitionMember = false): ReviewedCanonicalDispatchProof {
   return async (client, plan, locked) => {
     const { command } = plan;
-    requireFact(plan.pickedTargetQtyBefore === command.quantity,
+    requireFact(partitionMember || plan.pickedTargetQtyBefore === command.quantity,
       "HISTORICAL_DISPATCH_PARTIAL_PICKED_SCOPE", "One reviewed source must exhaust the exact remaining picked owner");
     const wmsProof = await owner.historicalProof(client, command, locked);
+    requireFact(!partitionMember || (custodyOnly && wmsProof.partition!==null && "partitionMemberPolicy" in wmsProof),
+      "HISTORICAL_DISPATCH_SPLIT_SOURCE_UNPROVEN","Explicit custody-only partition evidence is required");
     const commercial = (await client.query(`SELECT line.id::text AS line_id, orders.id::text AS oms_order_id,
         orders.status, orders.financial_status, orders.fulfillment_status AS order_fulfillment_status,
         line.fulfillment_status AS line_fulfillment_status, line.authority_fulfillable_quantity,
@@ -123,14 +125,24 @@ export function createHistoricalDispatchProof(owner: WmsCanonicalClaimDispatchSo
       "HISTORICAL_DISPATCH_LINE_PHYSICAL_CONFLICT", "Full effective physical line is incomplete, adjusted, split, replaced or differs from current fulfilled quantity");
     requireFact(physical.every((item) => item.id === command.physicalShipmentItemId
       ? item.receipt_count === 0 && item.source_id === command.sourceShipmentItemId && String(item.quantity_shipped) === command.quantity
-      : item.receipt_count === 1 && item.verified_receipt_count === 1)
+      : (item.receipt_count === 1 && item.verified_receipt_count === 1)
+        || (partitionMember && item.receipt_count===0 && wmsProof.partition?.some(member=>
+          member.sourceShipmentItemId===item.source_id && member.physicalShipmentItemId===item.id)))
       && physical.filter((item) => item.id === command.physicalShipmentItemId).length === 1,
-    "HISTORICAL_DISPATCH_LINE_POSTING_CONFLICT", "The reviewed source must be the only unposted physical item on the exact line");
+    "HISTORICAL_DISPATCH_LINE_POSTING_CONFLICT", partitionMember ? "The selected source and every other physical member require exact posting or unposted evidence" : "The reviewed source must be the only unposted physical item on the exact line");
 
+    if (partitionMember) {
+      requireFact(wmsProof.partition?.length===physical.length &&
+        physical.every(item=>wmsProof.partition?.some(member=>member.sourceShipmentItemId===item.source_id
+          && member.physicalShipmentItemId===item.id&&member.quantity===item.quantity_shipped)) &&
+        physical.filter(item=>item.receipt_count===0).reduce((sum,item)=>sum+BigInt(item.quantity_shipped),BigInt(0))===BigInt(plan.pickedTargetQtyBefore),
+        "HISTORICAL_DISPATCH_SPLIT_PICKED_CONSERVATION", "Complete unposted physical partition must equal the exact remaining picked owner");
+    }
     const settledSiblings = [];
     for (const member of wmsProof.partition ?? []) {
       if (member.sourceShipmentItemId === command.sourceShipmentItemId) continue;
       const known = physical.find((item) => item.id === member.physicalShipmentItemId);
+      if (partitionMember && known?.receipt_count===0) continue;
       requireFact(!!known && known.receipt_count === 1 && known.verified_receipt_count === 1,
         "HISTORICAL_DISPATCH_SPLIT_SIBLING_UNPOSTED", "Every non-root split child must already have its exact immutable dispatch receipt");
       const sibling = { orderId:command.orderId,orderItemId:command.orderItemId,productVariantId:command.productVariantId,
@@ -159,7 +171,11 @@ export function createHistoricalDispatchProof(owner: WmsCanonicalClaimDispatchSo
 
     // Current package allocation plan must own the exact commercially activated
     // item. Carrier evidence above remains independent of this commercial fact.
-    const activated = wmsProof.allocation === null ? [] : (await client.query(`SELECT activation.id::text, push.id::text AS push_id
+    const activationMembers=partitionMember ? wmsProof.partition!.map(member=>({allocation:member.allocation,physicalShipmentItemId:member.physicalShipmentItemId,quantity:member.quantity}))
+      : wmsProof.allocation===null ? [] : [{allocation:wmsProof.allocation,physicalShipmentItemId:command.physicalShipmentItemId,quantity:command.quantity}];
+    const activated=[];
+    for(const member of activationMembers) {
+      const activationRows=(await client.query(`SELECT activation.id::text, push.id::text AS push_id
       FROM oms.package_allocation_commercial_fulfillment_activations activation
       JOIN oms.channel_fulfillment_pushes push ON push.id=activation.channel_fulfillment_push_id
       JOIN oms.channel_fulfillment_push_items item ON item.channel_fulfillment_push_id=push.id
@@ -167,9 +183,10 @@ export function createHistoricalDispatchProof(owner: WmsCanonicalClaimDispatchSo
         AND push.oms_order_id=$3 AND item.oms_order_line_id=$4 AND item.quantity_pushed=$5
         AND push.push_status IN ('success','ignored')
       ORDER BY activation.id LIMIT 2${locked ? " FOR SHARE OF push" : ""}`,
-      [wmsProof.allocation.plan_id, command.physicalShipmentItemId, commercial.oms_order_id, commercial.line_id, command.quantity])).rows;
-    requireFact(wmsProof.allocation === null || activated.length === 1,
-      "HISTORICAL_DISPATCH_ACTIVATION_MISSING", "Exact current package-allocation commercial activation and posting proof is required");
+      [member.allocation.plan_id, member.physicalShipmentItemId, commercial.oms_order_id, commercial.line_id, member.quantity])).rows;
+      requireFact(activationRows.length===1,"HISTORICAL_DISPATCH_ACTIVATION_MISSING","Exact current package-allocation commercial activation and posting proof is required");
+      activated.push(...activationRows);
+    }
 
     const costs = await inventory.loadDispatchCosts({ client, costIds: plan.resources.flatMap((resource) =>
       resource.lots.flatMap((lot) => lot.picks.map((pick) => pick.orderItemCostId))) });
@@ -182,30 +199,35 @@ export function createHistoricalDispatchTool(pool: Pick<Pool, "connect">,
   beforeCommit: CanonicalClaimDispatchBeforeCommit = publishReviewedHistoricalDispatchInsideTransaction) {
   return {
     async run(flags: Flags) {
+      if(flags.partitionMember&&(!flags.custodyOnly||!flags.sourceItemId)) fail("INVALID_ARGUMENT","Partition-member repair requires one exact custody-only source");
       if (!flags.sourceItemId) {
         if (flags.mode === "execute") fail("INVALID_ARGUMENT", "Bulk execute is forbidden");
         return readDiscovery(pool, flags.limit);
       }
-      const owner = new WmsCanonicalClaimDispatchSourceOwner(true, flags.custodyOnly === true);
+      if(flags.partitionMember&&!flags.custodyOnly) fail("INVALID_ARGUMENT","Partition-member repair requires custody-only policy");
+      const owner = new WmsCanonicalClaimDispatchSourceOwner(true, flags.custodyOnly === true, flags.partitionMember===true);
       const resolver = new PostgresCanonicalClaimDispatchSourceCommandResolver(owner);
       const inventory = new PostgresCanonicalClaimInventoryRepository();
       const repository = new PostgresCanonicalClaimDispatchRepository(pool, owner, inventory, beforeCommit, () => new Date());
       const publicationPolicy = flags.custodyOnly ? "prove_no_exposure_change" as const : undefined;
-      const reviewProof = createHistoricalDispatchProof(owner, inventory, flags.custodyOnly === true);
+      const reviewProof = createHistoricalDispatchProof(owner, inventory, flags.custodyOnly === true, flags.partitionMember===true);
       let reviewedSiblingWait: unknown;
+      let reviewedPartitionMember: unknown;
       const proof: ReviewedCanonicalDispatchProof = async (client, plan, locked) => {
         const result = await reviewProof(client, plan, locked);
         if (!locked && result && typeof result === "object" && "wmsProof" in result) {
           const wms = result.wmsProof;
           if (wms && typeof wms === "object" && "siblingCorrectionEvidence" in wms)
             reviewedSiblingWait = wms.siblingCorrectionEvidence;
+          if (wms && typeof wms === "object" && "partitionMemberPolicy" in wms && "partition" in wms && "rootId" in wms)
+            reviewedPartitionMember = {policy:wms.partitionMemberPolicy,rootId:wms.rootId,members:wms.partition};
         }
         return result;
       };
       if (flags.mode === "dry-run") {
         const preview = await repository.previewPrepared(async (client) =>
           resolver.preview(client, await readSourceRequest(client, flags)), proof, publicationPolicy);
-        return { ...preview, ...(reviewedSiblingWait ? { reviewedSiblingCorrectionWait: reviewedSiblingWait } : {}), publicationEffect: flags.custodyOnly ? {
+        return { ...preview, ...(reviewedSiblingWait ? { reviewedSiblingCorrectionWait: reviewedSiblingWait } : {}), ...(reviewedPartitionMember ? {reviewedPartitionMember} : {}), publicationEffect: flags.custodyOnly ? {
           mode: "prove_no_exposure_change_on_apply",
           physicalOnHandDelta: "0", reservedQuantityDelta: "0",
           synchronousProviderCall: false, mayEnqueueProviderWork: false,
