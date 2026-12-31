@@ -54,7 +54,8 @@ function parse<T>(schema: z.ZodType<T>, value: unknown, entity: string): T {
 export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispatchSourceOwner, CanonicalClaimDispatchSourcePreparationOwner {
   /** Explicit repair mode never activates automatically in the shipment scheduler. */
   constructor(private readonly reviewedHistorical = false,
-    private readonly allowHistoricalSiblingWait = false) {}
+    private readonly allowHistoricalSiblingWait = false,
+    private readonly allowHistoricalPartitionMember = false) {}
 
   async historicalProof(client: Parameters<CanonicalClaimDispatchSourceOwner["lockDispatchSource"]>[0]["client"],
     command: import("@shared/types/inventory-availability-dispatch").CanonicalClaimDispatchCommand, locked: boolean) {
@@ -64,6 +65,13 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
       orderItemId: command.orderItemId, productVariantId: command.productVariantId,
       physicalShipmentItemId: command.physicalShipmentItemId, physicalShipmentId: command.physicalShipmentId,
       quantity: Number(command.quantity) };
+    if (this.allowHistoricalPartitionMember) {
+      const proof = await readHistoricalPartitionMember(client, ids, locked);
+      requireFact(proof.target.physicalShipmentItemId === command.physicalShipmentItemId && proof.target.physicalShipmentId === command.physicalShipmentId,
+        "WMS_DISPATCH_SPLIT_IDENTITY_CHANGED", "Partition member no longer maps to the reviewed physical package");
+      return { ...proof, allocation: proof.target.allocation, partition: proof.members,
+        partitionMemberPolicy: "historical_partition_member_custody_v1" };
+    }
     const children = await client.query("SELECT id FROM wms.outbound_shipment_items WHERE split_root_shipment_item_id=$1 AND id<>$1 LIMIT 1", [command.sourceShipmentItemId]);
     if (children.rows.length) {
       const proof = await readRootPartition(client, ids, locked, true);
@@ -174,7 +182,18 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
     // the last package. The safe narrow normal and historical slice requires
     // an explicit partition and existing immutable receipts for all siblings.
     let partitioned = false;
-    if (physicalRows.rows.length > 1) {
+    if (this.reviewedHistorical && this.allowHistoricalPartitionMember) {
+      const partition = await readHistoricalPartitionMember(client, {
+        sourceShipmentItemId:source.id,orderItemId:item.id,productVariantId:command.productVariantId,quantity:source.qty,
+      },locked);
+      // A child may have no direct physical pointer because the immutable
+      // allocation belongs to its root. Any independent child pointer is
+      // conflict evidence, not another candidate to choose from.
+      requireFact(source.id===partition.rootId ? physicalRows.rows.length>1 : physicalRows.rows.length===0,
+        "WMS_DISPATCH_SPLIT_IDENTITY_CHANGED", "Partition member has ambiguous independent physical ownership");
+      physicalRows.rows=[{id:partition.target.physicalShipmentItemId,physical_shipment_id:partition.target.physicalShipmentId}];
+      partitioned=true;
+    } else if (physicalRows.rows.length > 1) {
       const partition = await readRootPartition(client, {
         sourceShipmentItemId: source.id, orderItemId: item.id, productVariantId: command.productVariantId, quantity: source.qty,
       }, locked, this.reviewedHistorical);
@@ -511,7 +530,7 @@ type PartitionedHistoricalMember = {
 async function readRootPartition(
   client: Parameters<CanonicalClaimDispatchSourceOwner["lockDispatchSource"]>[0]["client"],
   ids: { sourceShipmentItemId: number; orderItemId: number; productVariantId: number; quantity: number },
-  locked: boolean, historical: boolean,
+  locked: boolean, historical: boolean, historicalMemberId?: number,
 ) {
   const sources = (await client.query(`SELECT item.id, item.shipment_id, item.order_item_id, item.product_variant_id,
       item.qty, item.split_root_shipment_item_id, item.tracking_id, item.commercial_requested_qty,
@@ -529,7 +548,7 @@ async function readRootPartition(
       && item.qty > 0 && (item.commercial_requested_qty === null || item.commercial_requested_qty === item.qty)
       && item.shipment_item_purpose === "customer_fulfillment" && item.provider_membership_state === "authoritative"
       && item.replacement_for_order_item_id === null && item.correction_for_shipment_item_id === null
-      && item.status === "shipped" && !item.held && (!item.requires_review || historical) && item.cancelled_at === null && item.voided_at === null
+      && item.status === "shipped" && !item.held && (!item.requires_review || (historical && historicalMemberId===undefined)) && item.cancelled_at === null && item.voided_at === null
       && item.header_purpose === "customer_fulfillment" && item.replaces_shipment_id === null
       && typeof item.tracking_id === "string" && /^[1-9][0-9]*$/.test(item.tracking_id.trim())
       && item.external_fulfillment_id?.trim() === `shipstation_shipment:${item.tracking_id.trim()}`
@@ -539,6 +558,15 @@ async function readRootPartition(
     && new Set(sources.map((source) => source.shipment_id)).size === sources.length,
   "WMS_DISPATCH_SPLIT_SOURCE_CONFLICT", "Split sources must have distinct exact provider and shipment identities");
   for (const source of sources) await assertShipmentNotRetiredPg(client, source.shipment_id, source.id);
+  if (historicalMemberId!==undefined) {
+    const competing=await client.query(`SELECT item.id FROM wms.physical_shipment_items item
+      LEFT JOIN wms.package_allocation_entries other_entry ON other_entry.id=item.package_allocation_entry_id
+      LEFT JOIN wms.package_allocation_source_lines other_source ON other_source.id=other_entry.package_allocation_source_line_id
+      WHERE item.legacy_wms_shipment_item_id=ANY($1::int[]) OR item.label_replacement_source_item_id=ANY($1::int[])
+         OR other_source.source_wms_shipment_item_id=ANY($2::int[]) LIMIT 1`,
+      [sources.map(source=>source.id),sources.filter(source=>source.id!==root.id).map(source=>source.id)]);
+    requireFact(competing.rows.length===0,"WMS_DISPATCH_SPLIT_IDENTITY_CHANGED","Partition member has competing direct, replacement or independently allocated physical ownership");
+  }
 
   const physical = (await client.query(`SELECT item.id::text AS item_id, package.id::text AS package_id,
       package.provider, package.provider_physical_shipment_id, package.tracking_number, package.status,
@@ -617,9 +645,10 @@ async function readRootPartition(
     requireFact(adjusted.rows.length === 0,"WMS_DISPATCH_PHYSICAL_CORRECTION","Split has adjustment, correction or replacement evidence");
     const carrier = await client.query(`SELECT label.id::text AS label_id,event.id::text AS event_id,command.id::text AS command_id,
         command.status,command.last_error_code
+        ${historicalMemberId!==undefined ? ",event.event_hash AS event_hash,matched.id::text AS match_id" : ""}
       FROM wms.shipping_provider_labels label
       JOIN wms.carrier_dispatch_commands command ON command.shipping_provider_label_id=label.id
-        AND ((command.status='succeeded' AND command.last_error_code IS DISTINCT FROM 'HISTORICAL_CUSTODY_EVIDENCE_ONLY') OR ($4::boolean AND (
+        AND ((command.status='succeeded' AND command.last_error_code IS DISTINCT FROM 'HISTORICAL_CUSTODY_EVIDENCE_ONLY') OR (($4::boolean OR $6::boolean) AND (
           ($5::boolean AND command.status='review_required'
             AND command.last_error_code='CARRIER_DISPATCH_APPLICATION_FAILED' AND command.lease_owner IS NULL AND command.lease_expires_at IS NULL)
           OR (NOT $5::boolean AND command.status='processing' AND command.last_error_code IS DISTINCT FROM 'HISTORICAL_CUSTODY_EVIDENCE_ONLY' AND command.lease_expires_at>NOW()))))
@@ -634,10 +663,11 @@ async function readRootPartition(
           WHERE link.shipping_provider_label_id=label.id AND link.legacy_wms_shipment_id=$3 AND link.source='legacy_provider_physical_identity'))
         AND label.label_status='active' AND label.voided_at IS NULL AND label.label_direction='outbound'
         AND event.dispatch_evidence='confirmed' AND event.normalized_tracking_number=label.normalized_tracking_number
+        AND (NOT $6::boolean OR event.event_hash ~ '^[a-f0-9]{64}$')
         AND matched.id=(SELECT latest.id FROM wms.carrier_tracking_event_matches latest
            WHERE latest.carrier_tracking_event_id=event.id ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1)
       ORDER BY event.id LIMIT 2${locked ? " FOR UPDATE OF label,event,command" : ""}`,
-    [item.provider_physical_shipment_id,item.tracking_number,source.shipment_id,source.id===root.id,historical]);
+    [item.provider_physical_shipment_id,item.tracking_number,source.shipment_id,source.id===root.id,historical,historical && historicalMemberId!==undefined]);
     requireFact(carrier.rows.length === 1 && (item.original_label_id === null || item.original_label_id === carrier.rows[0].label_id)
       && (retained[0].label_id === null || retained[0].label_id === carrier.rows[0].label_id),
     "WMS_DISPATCH_SPLIT_CARRIER_PROOF_REQUIRED", "Every split portion needs exact current carrier proof; siblings also require their legacy provider-label linkage");
@@ -651,5 +681,27 @@ async function readRootPartition(
   requireFact(new Set(members.map((member)=>member.physicalShipmentItemId)).size===members.length
     && new Set(members.map((member)=>member.allocation.current_entry_id)).size===members.length,
   "WMS_DISPATCH_SPLIT_IDENTITY_CHANGED","Current and originating split portions must be uniquely partitioned");
-  return { members, target:members.find((member)=>member.sourceShipmentItemId===root.id)! };
+  const target=members.find((member)=>member.sourceShipmentItemId===(historicalMemberId ?? root.id));
+  requireFact(!!target,"WMS_DISPATCH_SPLIT_IDENTITY_CHANGED","Selected member does not belong to the current partition");
+  return { members, target, ...(historicalMemberId!==undefined ? {rootId:root.id} : {}) };
+}
+
+/** The explicit historical partition-member policy may address an exact child
+ * without rewriting its immutable allocation root. Every shipped member is
+ * independently proved before one source can settle. */
+async function readHistoricalPartitionMember(
+  client: Parameters<CanonicalClaimDispatchSourceOwner["lockDispatchSource"]>[0]["client"],
+  ids: {sourceShipmentItemId:number;orderItemId:number;productVariantId:number;quantity:number},locked:boolean,
+) {
+  const row=(await client.query(`SELECT member.id,member.qty,root.id AS root_id,root.qty AS root_qty
+    FROM wms.outbound_shipment_items member
+    JOIN wms.outbound_shipment_items root ON root.id=COALESCE(member.split_root_shipment_item_id,member.id)
+    WHERE member.id=$1 AND member.order_item_id=$2 AND member.product_variant_id=$3`,
+    [ids.sourceShipmentItemId,ids.orderItemId,ids.productVariantId])).rows[0];
+  requireFact(!!row&&row.qty===ids.quantity,
+    "WMS_DISPATCH_SPLIT_SOURCE_CONFLICT","An exact selected root/child source is required");
+  const proof=await readRootPartition(client,{...ids,sourceShipmentItemId:row.root_id,quantity:row.root_qty},locked,true,ids.sourceShipmentItemId);
+  requireFact(proof.target.quantity===ids.quantity&&proof.rootId===row.root_id,
+    "WMS_DISPATCH_SPLIT_IDENTITY_CHANGED","Selected member quantity or root changed");
+  return {...proof,rootId:row.root_id};
 }

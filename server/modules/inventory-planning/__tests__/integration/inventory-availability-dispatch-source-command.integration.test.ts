@@ -404,7 +404,7 @@ describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owne
     await expect(normalDispatch()).rejects.toMatchObject({ code });
     expect(await snapshot()).toEqual(before); expect(hook).not.toHaveBeenCalled();
   });
-  async function partitionFixture(settleSecond = true, targetPool = pool) {
+  async function partitionFixture(settleSecond = true, targetPool = pool, settleFirst = true) {
     // Post both child receipts before physical allocation materialization, so
     // their immutable physical pointers are NULL, exactly like older history.
     await targetPool.query(`UPDATE wms.outbound_shipment_items SET qty=1,tracking_id='12345' WHERE id=101;
@@ -417,7 +417,7 @@ describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owne
     const owner = new WmsCanonicalClaimDispatchSourceOwner();
     const resolver = new PostgresCanonicalClaimDispatchSourceCommandResolver(owner);
     const store = new PostgresCanonicalClaimDispatchRepository(targetPool, owner,new PostgresCanonicalClaimInventoryRepository(),async()=>undefined,()=>DISPATCH_TIME);
-    await store.dispatchPrepared((client)=>resolver.resolve(client,{...request(),sourceShipmentItemId:102,outboundShipmentId:91,quantity:"2"}));
+    if(settleFirst) await store.dispatchPrepared((client)=>resolver.resolve(client,{...request(),sourceShipmentItemId:102,outboundShipmentId:91,quantity:"2"}));
     if(settleSecond) await store.dispatchPrepared((client)=>resolver.resolve(client,{...request(),sourceShipmentItemId:103,outboundShipmentId:92,quantity:"2"}));
     await targetPool.query(`INSERT INTO wms.package_allocation_source_lines VALUES(200,101,5,71,105,'customer_fulfillment',NULL,NULL,300);
       INSERT INTO wms.package_allocation_groups VALUES(201,3);
@@ -445,6 +445,14 @@ describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owne
       INSERT INTO oms.channel_fulfillment_pushes VALUES(1400,900,'success');
       INSERT INTO oms.channel_fulfillment_push_items VALUES(1401,1400,703,800,1);
       INSERT INTO oms.package_allocation_commercial_fulfillment_activations VALUES(1402,202,1400);`);
+  }
+  async function unpostedPartitionFixture(targetPool=pool) {
+    await partitionFixture(false,targetPool,false);
+    await targetPool.query(`UPDATE wms.carrier_dispatch_commands SET status='review_required',last_error_code='CARRIER_DISPATCH_APPLICATION_FAILED';
+      UPDATE wms.carrier_tracking_events SET event_hash=repeat('e',64);
+      INSERT INTO oms.channel_fulfillment_pushes VALUES(1403,900,'success'),(1404,900,'success');
+      INSERT INTO oms.channel_fulfillment_push_items VALUES(1405,1403,701,800,2),(1406,1404,702,800,2);
+      INSERT INTO oms.package_allocation_commercial_fulfillment_activations VALUES(1407,205,1403),(1408,206,1404);`);
   }
   async function fullPublicationFixture(mode: string) {
     const db = await createInventoryCutoverTestDatabase(databaseUrl, disposable, cutoverCompositionBaseSql);
@@ -532,6 +540,44 @@ await real.query(migration);
         await projectionTx.query("UPDATE wms.outbound_shipments SET status='shipped' WHERE id=90");
         await check();
       }finally{await projectionTx.query("ROLLBACK");projectionTx.release();}
+      if (mode==="custody-only-partition-member") {
+        await unpostedPartitionFixture(real);
+        const fullTool=createHistoricalDispatchTool(real);
+        const durable=async()=>Promise.all(["inventory.inventory_publication_outbox","inventory.publication_selection_work","oms.order_item_costs",
+          "wms.carrier_dispatch_commands","wms.outbound_shipments","wms.outbound_shipment_items","wms.physical_shipment_items",
+          "wms.orders","wms.order_items","wms.pick_corrections","wms.pick_correction_events","oms.oms_orders","oms.oms_order_lines"].map(async(table)=>
+          (await real.query(`SELECT to_jsonb(row) value FROM ${table} row ORDER BY to_jsonb(row)::text`)).rows));
+        const before=await durable();
+        const base={...flags,custodyOnly:true,partitionMember:true};
+        const rootBefore=await fullTool.run(base);
+        if(!("reviewHash" in rootBefore))throw new Error("Expected initial root review");
+        const selected=await fullTool.run({...base,sourceItemId:103});
+        if(!("reviewHash" in selected))throw new Error("Expected child review");
+        expect(selected).toMatchObject({plan:{quantity:"2",pickedTargetQtyBefore:"5",physicalOnHandDelta:"0",reservedQuantityDelta:"0"},
+          reviewedPartitionMember:{policy:"historical_partition_member_custody_v1",rootId:101}});
+        const first=await fullTool.run({...base,sourceItemId:103,mode:"execute",reviewHash:selected.reviewHash});
+        expect(first).toMatchObject({plan:{quantity:"2"}}); expect(await durable()).toEqual(before);
+        // A concurrent/earlier member commit invalidates every previously
+        // reviewed remaining plan; re-preview under the new picked amount.
+        await expect(fullTool.run({...base,mode:"execute",reviewHash:rootBefore.reviewHash})).rejects.toMatchObject({code:"CLAIM_DISPATCH_REVIEW_CHANGED"});
+        expect(await durable()).toEqual(before);
+        const root=await fullTool.run(base);
+        if(!("reviewHash" in root))throw new Error("Expected current root review");
+        expect(root.plan.pickedTargetQtyBefore).toBe("3");
+        await fullTool.run({...base,mode:"execute",reviewHash:root.reviewHash});
+        const last=await fullTool.run({...base,sourceItemId:102});
+        if(!("reviewHash" in last))throw new Error("Expected last child review");
+        expect(last.plan.pickedTargetQtyBefore).toBe("2");
+        await fullTool.run({...base,sourceItemId:102,mode:"execute",reviewHash:last.reviewHash});
+        expect(await fullTool.run({...base,sourceItemId:103,mode:"execute",reviewHash:selected.reviewHash})).toEqual(first);
+        expect(await durable()).toEqual(before);
+        expect((await real.query("SELECT source_shipment_item_id,physical_shipment_item_id::text,quantity::text FROM inventory.availability_claim_dispatch_receipts ORDER BY source_shipment_item_id")).rows)
+          .toEqual([{source_shipment_item_id:101,physical_shipment_item_id:"703",quantity:"1"},
+            {source_shipment_item_id:102,physical_shipment_item_id:"701",quantity:"2"},{source_shipment_item_id:103,physical_shipment_item_id:"702",quantity:"2"}]);
+        expect((await real.query("SELECT variant_qty,reserved_qty,picked_qty FROM inventory.inventory_levels WHERE id=60")).rows)
+          .toEqual([{variant_qty:10,reserved_qty:4,picked_qty:3}]);
+        return;
+      }
       if (mode==="custody-only-sibling-correction") {
         await siblingCorrectionWait(real);
         const fullTool=createHistoricalDispatchTool(real);
@@ -673,6 +719,31 @@ await real.query(migration);
   }
   it.each(["strict","custody-only-stale-desired","custody-only-blocked-mapping","custody-only-partial-refund"])("settles exact historical custody with no new provider work (%s)", fullPublicationFixture,60_000);
   it("settles sibling historical custody through the real publication fence without changing correction or carrier command",()=>fullPublicationFixture("custody-only-sibling-correction"),60_000);
+  it("settles an exact fully shipped partition member at a time with conservation and real publication fence",()=>fullPublicationFixture("custody-only-partition-member"),60_000);
+  it("previews a selected child against the complete unposted partition without changing inventory or carrier commands",async()=>{
+    await unpostedPartitionFixture();
+    const before=await snapshot();
+    await expect(tool().run({...flags,custodyOnly:true})).rejects.toMatchObject({code:"WMS_DISPATCH_SPLIT_CARRIER_PROOF_REQUIRED"});
+    const reviewed=await tool().run({...flags,custodyOnly:true,partitionMember:true,sourceItemId:102});
+    expect(reviewed).toMatchObject({plan:{quantity:"2",pickedTargetQtyBefore:"5",physicalOnHandDelta:"0",reservedQuantityDelta:"0",
+      command:{sourceShipmentItemId:102,physicalShipmentItemId:"701"}},reviewedPartitionMember:{policy:"historical_partition_member_custody_v1",rootId:101,members:expect.any(Array)}});
+    expect(await snapshot()).toEqual(before);expect(hook).not.toHaveBeenCalled();
+  });
+  it.each([
+    ["competing direct physical pointer","INSERT INTO wms.physical_shipment_items(id,physical_shipment_id,legacy_wms_shipment_item_id,wms_order_item_id,product_variant_id,quantity_shipped) VALUES(704,720,103,71,105,2)","WMS_DISPATCH_SPLIT_IDENTITY_CHANGED"],
+    ["excess picked owner","UPDATE wms.outbound_shipment_items SET qty=1 WHERE id=103; UPDATE wms.physical_shipment_items SET quantity_shipped=1 WHERE id=702; UPDATE wms.package_allocation_entries SET quantity=1 WHERE id=224; UPDATE wms.package_allocation_source_lines SET source_quantity=4 WHERE id=200; UPDATE wms.order_items SET quantity=4,picked_quantity=4,fulfilled_quantity=4 WHERE id=71; UPDATE oms.oms_order_lines SET authority_fulfillable_quantity=4 WHERE id=800; UPDATE oms.channel_fulfillment_push_items SET quantity_pushed=1 WHERE id=1406","HISTORICAL_DISPATCH_SPLIT_PICKED_CONSERVATION"],
+    ["queued sibling","UPDATE wms.outbound_shipments SET status='queued' WHERE id=92","WMS_DISPATCH_SPLIT_SOURCE_CONFLICT"],
+    ["unconfirmed sibling","UPDATE wms.carrier_tracking_events SET dispatch_evidence='not_confirmed' WHERE id=1102","WMS_DISPATCH_SPLIT_CARRIER_PROOF_REQUIRED"],
+    ["leased sibling","UPDATE wms.carrier_dispatch_commands SET lease_owner='worker',lease_expires_at=NOW()+interval '1 minute' WHERE id=1202","WMS_DISPATCH_SPLIT_CARRIER_PROOF_REQUIRED"],
+    ["missing sibling event hash","UPDATE wms.carrier_tracking_events SET event_hash=NULL WHERE id=1102","WMS_DISPATCH_SPLIT_CARRIER_PROOF_REQUIRED"],
+    ["missing exact child link","DELETE FROM wms.shipping_provider_label_links WHERE legacy_wms_shipment_id=92","WMS_DISPATCH_SPLIT_CARRIER_PROOF_REQUIRED"],
+    ["missing sibling activation","DELETE FROM oms.package_allocation_commercial_fulfillment_activations WHERE package_allocation_plan_id=206","HISTORICAL_DISPATCH_ACTIVATION_MISSING"],
+  ])("partition-member review rejects an unproved sibling (%s)",async (_name,sql,code)=>{
+    await unpostedPartitionFixture(); await pool.query(sql);
+    const before=await snapshot();
+    await expect(tool().run({...flags,custodyOnly:true,partitionMember:true,sourceItemId:102})).rejects.toMatchObject({code});
+    expect(await snapshot()).toEqual(before);expect(hook).not.toHaveBeenCalled();
+  });
   it("repairs the retained split root by exact provider identity, never the first physical row or prior child receipts", async () => {
     await partitionFixture();
     const before = await snapshot();
@@ -1277,6 +1348,12 @@ describe("historical repair CLI admission", () => {
     ["--execute", "--source-item-id=101", "--actor=a", "--reason=b", "--review-hash=not-reviewed"],
   ].map(args => [args]))("rejects incomplete or ambiguous arguments %j", (args) => {
     expect(() => parseFlags(args)).toThrow();
+  });
+  it("admits historical partition-member policy only with an exact custody-only source review",()=>{
+    expect(()=>parseFlags(["--partition-member","--dry-run","--source-item-id=101","--actor=a","--reason=b"])).toThrow();
+    expect(()=>parseFlags(["--partition-member","--custody-only"])).toThrow();
+    expect(parseFlags(["--partition-member","--custody-only","--dry-run","--source-item-id=101","--actor=a","--reason=b"]))
+      .toMatchObject({partitionMember:true,custodyOnly:true,sourceItemId:101,mode:"dry-run"});
   });
   it("admits custody-only policy only with an exact source review",()=>{
     expect(()=>parseFlags(["--custody-only"])).toThrow();

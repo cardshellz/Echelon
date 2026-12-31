@@ -706,6 +706,35 @@
       "configuration": "verification/historical-sibling-custody/mutate-other-owner.cfg",
       "expected": "violation",
       "invariant": "NoOtherOwnerChanges"
+    },
+    {
+      "model": "verification/historical-partition-member/HistoricalPartitionMember.tla",
+      "configuration": "verification/historical-partition-member/HistoricalPartitionMember.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/historical-partition-member/HistoricalPartitionMember.tla",
+      "configuration": "verification/historical-partition-member/ignore-coverage.cfg",
+      "expected": "violation",
+      "invariant": "ExactCoverage"
+    },
+    {
+      "model": "verification/historical-partition-member/HistoricalPartitionMember.tla",
+      "configuration": "verification/historical-partition-member/ignore-stale.cfg",
+      "expected": "violation",
+      "invariant": "FreshReview"
+    },
+    {
+      "model": "verification/historical-partition-member/HistoricalPartitionMember.tla",
+      "configuration": "verification/historical-partition-member/duplicate-receipt.cfg",
+      "expected": "violation",
+      "invariant": "NoDuplicateReceipt"
+    },
+    {
+      "model": "verification/historical-partition-member/HistoricalPartitionMember.tla",
+      "configuration": "verification/historical-partition-member/change-exposure.cfg",
+      "expected": "violation",
+      "invariant": "NoExposureChange"
     }
   ]
 }
