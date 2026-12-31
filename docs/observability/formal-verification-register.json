@@ -635,6 +635,34 @@
             }
           ],
           "remainingProof": "Packing UI remains non-live; complete warehouse-scoped API access, shipment-specific cartons and actual parcel confirmation with current owner evidence before connected packing acceptance."
+        },
+        {
+          "invariant": "A due carrier retry with a previous corrective-pick error and positively proved current package-bound unresolved correction must not lease another attempt; resolving the correction automatically restores retry admission without consuming the transport budget. An ambiguous package, other error, new command or expired lease is not suppressed.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/shipping/__tests__/integration/carrier-tracking-recovery.integration.test.ts",
+              "caseName": "does not spend attempts or call the dispatch provider while an exact current package has an unresolved correction; resumes after resolution"
+            },
+            {
+              "kind": "unit",
+              "file": "server/modules/operations/__tests__/unit/control-tower-v2.domain.test.ts",
+              "caseName": "shows an exact human correction wait as such rather than an overdue transport retry"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/carrier-correction-wait/CarrierCorrectionWait.tla",
+              "caseName": "NoRepeatedBlockedWork",
+              "configuration": "verification/carrier-correction-wait/CarrierCorrectionWait.cfg"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/carrier-correction-wait/CarrierCorrectionWait.tla",
+              "caseName": "NoLostEligibleWork",
+              "configuration": "verification/carrier-correction-wait/CarrierCorrectionWait.cfg"
+            }
+          ],
+          "remainingProof": "Verify ordinary deployed scheduler skips exact waiting packages, other eligible work proceeds, and a physically resolved correction naturally resumes; no forced production correction or provider call."
         }
       ]
     },
