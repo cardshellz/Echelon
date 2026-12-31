@@ -207,6 +207,14 @@ const historicalEvidenceSql = `
     oms_order_line_id bigint,quantity_pushed integer);
   CREATE TABLE oms.package_allocation_commercial_fulfillment_activations(id bigint PRIMARY KEY,package_allocation_plan_id bigint,channel_fulfillment_push_id bigint);
 `;
+const historicalReturnEvidenceSql = `
+  CREATE SCHEMA returns;
+  CREATE TABLE returns.customer_return_claimed_quantities(wms_order_item_id integer PRIMARY KEY,claimed_quantity bigint);
+  CREATE TABLE returns.return_cases(id bigint PRIMARY KEY,oms_order_id bigint);
+  CREATE TABLE returns.return_case_items(id bigint PRIMARY KEY,return_case_id bigint,oms_order_line_id bigint,wms_order_item_id integer);
+  CREATE TABLE wms.returns(id bigint PRIMARY KEY,order_id integer);
+  CREATE TABLE wms.return_items(id bigint PRIMARY KEY,return_id bigint,order_item_id integer,oms_order_line_id bigint);
+`;
 const historicalFixtureSql = `${dispatchRuntimeFixtureSql}
   ALTER TABLE wms.orders ADD COLUMN oms_fulfillment_order_id text, ADD COLUMN source text, ADD COLUMN source_table_id text;
   ALTER TABLE wms.order_items ADD COLUMN oms_order_line_id bigint, ADD COLUMN quantity integer,
@@ -236,12 +244,7 @@ const historicalFixtureSql = `${dispatchRuntimeFixtureSql}
   CREATE TABLE wms.shipping_engine_orders (id bigint PRIMARY KEY,shipment_request_id bigint,provider text,provider_order_id text);
   CREATE TABLE oms.shipstation_label_recovery_work (provider_label_id bigint PRIMARY KEY,state text);
   CREATE TABLE wms.ebay_label_replacement_work (shipping_provider_label_id bigint PRIMARY KEY,state text);
-  CREATE SCHEMA returns;
-  CREATE TABLE returns.customer_return_claimed_quantities(wms_order_item_id integer PRIMARY KEY,claimed_quantity bigint);
-  CREATE TABLE returns.return_cases(id bigint PRIMARY KEY,oms_order_id bigint);
-  CREATE TABLE returns.return_case_items(id bigint PRIMARY KEY,return_case_id bigint,oms_order_line_id bigint);
-  CREATE TABLE wms.returns(id bigint PRIMARY KEY,order_id integer);
-  CREATE TABLE wms.return_items(id bigint PRIMARY KEY,return_id bigint,order_item_id integer,oms_order_line_id bigint);
+  ${historicalReturnEvidenceSql}
   ${readFileSync("migrations/900000099000022980001_historical_shipment_projection_receipts.sql","utf8")}`;
 describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owner", () => {
   let database: InventoryCutoverTestDatabase;
@@ -410,7 +413,7 @@ describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owne
       INSERT INTO oms.channel_fulfillment_push_items VALUES(1401,1400,703,800,1);
       INSERT INTO oms.package_allocation_commercial_fulfillment_activations VALUES(1402,202,1400);`);
   }
-  it.each(["strict","custody-only-stale-desired","custody-only-blocked-mapping"])("settles an exact retained split root with no new provider work (%s)", async (mode) => {
+  it.each(["strict","custody-only-stale-desired","custody-only-blocked-mapping","custody-only-partial-refund"])("settles exact historical custody with no new provider work (%s)", async (mode) => {
     const db = await createInventoryCutoverTestDatabase(databaseUrl, disposable, cutoverCompositionBaseSql);
     const real = db.pool;
     try {
@@ -496,6 +499,40 @@ await real.query(migration);
         await projectionTx.query("UPDATE wms.outbound_shipments SET status='shipped' WHERE id=90");
         await check();
       }finally{await projectionTx.query("ROLLBACK");projectionTx.release();}
+      if (mode==="custody-only-partial-refund") {
+        await real.query(historicalReturnEvidenceSql);
+        // Full production publication stack, a whole source and a separate
+        // refunded line: previously only the reduced fixture exercised this proof.
+        await real.query(`UPDATE oms.oms_orders SET financial_status='partially_refunded',refunded_at=NOW() WHERE id=900;
+          UPDATE wms.outbound_shipments SET status='cancelled' WHERE id=91;
+          INSERT INTO oms.oms_order_lines(id,order_id,product_variant_id,quantity,fulfillment_status,authority_fulfillable_quantity,cancelled_quantity,refunded_quantity)
+            VALUES(801,900,105,1,'fulfilled',1,0,1);
+          INSERT INTO wms.order_items(id,order_id,oms_order_line_id,product_id,quantity,picked_quantity,fulfilled_quantity,status,on_hold,requires_shipping)
+            VALUES(72,70,801,105,1,1,1,'completed',false,1);
+          INSERT INTO wms.returns VALUES(1,70);
+          INSERT INTO wms.return_items VALUES(10,1,72,801);
+          INSERT INTO returns.return_cases VALUES(1,900);
+          INSERT INTO returns.return_case_items VALUES(1,1,801,72);`);
+        const fullTool=createHistoricalDispatchTool(real);
+        const review=await fullTool.run({...flags,custodyOnly:true});
+        if(!("reviewHash" in review))throw new Error("Expected custody-only partial-refund preview");
+        expect(review.plan).toMatchObject({quantity:"5",physicalOnHandDelta:"0",reservedQuantityDelta:"0",createsPick:false,createsCogs:false});
+        const durable=async()=>Promise.all(["inventory.inventory_publication_outbox","inventory.publication_selection_work","oms.order_item_costs","wms.carrier_dispatch_commands",
+          "oms.oms_orders","oms.oms_order_lines","returns.customer_return_claimed_quantities","wms.return_items","returns.return_case_items"].map(async(table)=>
+          (await real.query(`SELECT to_jsonb(row) value FROM ${table} row ORDER BY to_jsonb(row)::text`)).rows));
+        const before=await durable();
+        const apply=()=>fullTool.run({...flags,custodyOnly:true,mode:"execute",reviewHash:review.reviewHash});
+        const applied=await apply();
+        expect(applied).toMatchObject({plan:{quantity:"5",physicalOnHandDelta:"0",reservedQuantityDelta:"0"}});
+        expect(await durable()).toEqual(before);
+        expect(await apply()).toEqual(applied);
+        expect(await durable()).toEqual(before);
+        expect((await real.query("SELECT variant_qty,reserved_qty,picked_qty FROM inventory.inventory_levels WHERE id=60")).rows)
+          .toEqual([{variant_qty:10,reserved_qty:4,picked_qty:3}]);
+        expect((await real.query("SELECT source_shipment_item_id,physical_shipment_item_id::text,quantity::text FROM inventory.availability_claim_dispatch_receipts")).rows)
+          .toEqual([{source_shipment_item_id:101,physical_shipment_item_id:"701",quantity:"5"}]);
+        return;
+      }
       await partitionFixture(true,real);
       await flagHistoricalSource("shipstation_duplicate_order_key_repaired",90,real);
       const reviewedTool = createHistoricalDispatchTool(real);
@@ -793,6 +830,10 @@ await real.query(migration);
     ["unallocated warehouse return","INSERT INTO wms.returns VALUES(1,70)"],
     ["unallocated warehouse item","INSERT INTO wms.returns VALUES(1,70); INSERT INTO wms.return_items VALUES(10,1,NULL,NULL)"],
     ["unallocated commercial case","INSERT INTO returns.return_cases VALUES(1,900)"],
+    ["commercial case exact WMS item without OMS line","INSERT INTO returns.return_cases VALUES(1,900); INSERT INTO returns.return_case_items VALUES(1,1,NULL,71)"],
+    ["unallocated commercial case item","INSERT INTO returns.return_cases VALUES(1,900); INSERT INTO returns.return_case_items VALUES(1,1,NULL,NULL)"],
+    ["warehouse item foreign identity","INSERT INTO wms.returns VALUES(1,70); INSERT INTO wms.return_items VALUES(10,1,999,999)"],
+    ["commercial item foreign identity","INSERT INTO returns.return_cases VALUES(1,900); INSERT INTO returns.return_case_items VALUES(1,1,999,999)"],
   ])("refuses historical partial-refund exception on %s",async(_name,patch)=>{
     await partiallyRefundedOrder();await pool.query(patch);
     const before=await snapshot();
