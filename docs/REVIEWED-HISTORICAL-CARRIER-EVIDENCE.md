@@ -95,3 +95,22 @@ physical stock, reservations, order lines, COGS, package contents, carrier
 command state, or provider data. After actual projection proof, preview the
 separate explicit historical picked-custody settlement per exact source;
 execute only under its own reviewed hash and publication-neutral policy.
+
+## Historical line on a partially refunded order
+
+A commercial order can have a genuine partial refund on another line while
+a different fully shipped, fulfilled line remains unrefunded. The explicit
+historical **whole-source custody-only** review can admit the unaffected line
+only if its exact OMS authority still equals the complete WMS quantity, its own
+cancelled and refunded quantities are zero, and the Returns owner proves zero
+allocated return quantity, no WMS or OMS return item, no attributable or
+ambiguous return journal, and no unallocated return header/item/case on the
+order. The entire return proof is hash-bound and rechecked under the exact
+locked serializable apply. A later return fails the review.
+
+This does not admit fully refunded orders, refunded or cancelled lines,
+partial/current fulfillment, split allocations, cancelled or queued header
+states, or ordinary dispatch. The same exact physical allocation, original
+picked lot and cost, no prior receipt, and canonical no-publication-effect
+fences are still required. No refund, physical stock or cost action is
+performed by this exception.
