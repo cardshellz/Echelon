@@ -527,10 +527,12 @@ type PartitionedHistoricalMember = {
  * receipt for every other child and no duplicate inventory posting. At most 64
  * source portions may be examined in one transaction.
  */
+type QueuedSplitProjectionContext = { headerId:number; labelId:string; physicalShipmentId:string; providerPhysicalId:string; trackingNumber:string };
+
 async function readRootPartition(
   client: Parameters<CanonicalClaimDispatchSourceOwner["lockDispatchSource"]>[0]["client"],
   ids: { sourceShipmentItemId: number; orderItemId: number; productVariantId: number; quantity: number },
-  locked: boolean, historical: boolean, historicalMemberId?: number,
+  locked: boolean, historical: boolean, historicalMemberId?: number, projection?:QueuedSplitProjectionContext,
 ) {
   const sources = (await client.query(`SELECT item.id, item.shipment_id, item.order_item_id, item.product_variant_id,
       item.qty, item.split_root_shipment_item_id, item.tracking_id, item.commercial_requested_qty,
@@ -541,6 +543,18 @@ async function readRootPartition(
     WHERE item.id=$1 OR item.split_root_shipment_item_id=$1
     ORDER BY item.id LIMIT 65${locked ? " FOR UPDATE OF item,header" : ""}`, [ids.sourceShipmentItemId])).rows;
   const root = sources.find((item) => item.id === ids.sourceShipmentItemId);
+  // Explicit status-only projection is limited to one queued child paired with
+  // its already shipped, specifically repaired duplicate-order-key root.
+  const projectedChild = (item:typeof sources[number]) => !!projection &&
+    item.id===historicalMemberId && item.id!==root?.id &&
+    item.shipment_id===projection.headerId && item.status==="queued" &&
+    !item.requires_review && item.tracking_id===projection.providerPhysicalId &&
+    (item.tracking_number===null || item.tracking_number===projection.trackingNumber);
+  if(projection) requireFact(historical && historicalMemberId!==undefined &&
+    sources.length===2 && !!root && root.status==="shipped" &&
+    root.requires_review && root.review_reason==="shipstation_duplicate_order_key_repaired" &&
+    sources.filter(projectedChild).length===1,
+    "HISTORICAL_PROJECTION_SPLIT_UNPROVEN","Projection requires the exact queued child and its repaired shipped root");
   requireFact(sources.length >= 2 && sources.length <= 64 && !!root && root.qty === ids.quantity
     && (root.split_root_shipment_item_id === null || root.split_root_shipment_item_id === root.id)
     && sources.every((item) => (item.id === root.id || item.split_root_shipment_item_id === root.id)
@@ -548,7 +562,7 @@ async function readRootPartition(
       && item.qty > 0 && (item.commercial_requested_qty === null || item.commercial_requested_qty === item.qty)
       && item.shipment_item_purpose === "customer_fulfillment" && item.provider_membership_state === "authoritative"
       && item.replacement_for_order_item_id === null && item.correction_for_shipment_item_id === null
-      && item.status === "shipped" && !item.held
+      && (item.status === "shipped" || projectedChild(item)) && !item.held
       // Explicit historical partition repair may retain a duplicate-order-key
       // review ONLY on its root. The exact current ShipStation review mapping
       // is proved below for that root, even when a child is selected. Ordinary
@@ -559,7 +573,7 @@ async function readRootPartition(
       && item.header_purpose === "customer_fulfillment" && item.replaces_shipment_id === null
       && typeof item.tracking_id === "string" && /^[1-9][0-9]*$/.test(item.tracking_id.trim())
       && item.external_fulfillment_id?.trim() === `shipstation_shipment:${item.tracking_id.trim()}`
-      && typeof item.tracking_number === "string" && item.tracking_number.trim() !== ""),
+      && (projectedChild(item) || (typeof item.tracking_number === "string" && item.tracking_number.trim() !== ""))),
   "WMS_DISPATCH_SPLIT_SOURCE_CONFLICT", "Retained root and every child need complete authoritative shipped provider identity and matching order/variant/quantity");
   requireFact(new Set(sources.map((source) => source.tracking_id.trim())).size === sources.length
     && new Set(sources.map((source) => source.shipment_id)).size === sources.length,
@@ -638,7 +652,7 @@ async function readRootPartition(
   const members: PartitionedHistoricalMember[] = [];
   for (const source of sources) {
     const mapped = physical.filter((item) => item.provider_physical_shipment_id === source.tracking_id.trim()
-      && item.tracking_number?.trim() === source.tracking_number.trim() && item.quantity_shipped === source.qty);
+      && item.tracking_number?.trim() === (projectedChild(source) ? projection!.trackingNumber : source.tracking_number.trim()) && item.quantity_shipped === source.qty);
     requireFact(mapped.length === 1, "WMS_DISPATCH_SPLIT_IDENTITY_CHANGED",
       "Each retained/child source must map to exactly one physical provider identity and quantity");
     const item = mapped[0];
@@ -690,6 +704,9 @@ async function readRootPartition(
   "WMS_DISPATCH_SPLIT_IDENTITY_CHANGED","Current and originating split portions must be uniquely partitioned");
   const target=members.find((member)=>member.sourceShipmentItemId===(historicalMemberId ?? root.id));
   requireFact(!!target,"WMS_DISPATCH_SPLIT_IDENTITY_CHANGED","Selected member does not belong to the current partition");
+  if(projection) requireFact(target.physicalShipmentId===projection.physicalShipmentId &&
+    target.carrier.label_id===projection.labelId,
+    "HISTORICAL_PROJECTION_SPLIT_UNPROVEN","Projected child must bind the exact current label and physical package");
   return { members, target, ...(historicalMemberId!==undefined ? {rootId:root.id} : {}) };
 }
 
@@ -698,7 +715,7 @@ async function readRootPartition(
  * independently proved before one source can settle. */
 async function readHistoricalPartitionMember(
   client: Parameters<CanonicalClaimDispatchSourceOwner["lockDispatchSource"]>[0]["client"],
-  ids: {sourceShipmentItemId:number;orderItemId:number;productVariantId:number;quantity:number},locked:boolean,
+  ids: {sourceShipmentItemId:number;orderItemId:number;productVariantId:number;quantity:number},locked:boolean,projection?:QueuedSplitProjectionContext,
 ) {
   const row=(await client.query(`SELECT member.id,member.qty,root.id AS root_id,root.qty AS root_qty
     FROM wms.outbound_shipment_items member
@@ -707,8 +724,19 @@ async function readHistoricalPartitionMember(
     [ids.sourceShipmentItemId,ids.orderItemId,ids.productVariantId])).rows[0];
   requireFact(!!row&&row.qty===ids.quantity,
     "WMS_DISPATCH_SPLIT_SOURCE_CONFLICT","An exact selected root/child source is required");
-  const proof=await readRootPartition(client,{...ids,sourceShipmentItemId:row.root_id,quantity:row.root_qty},locked,true,ids.sourceShipmentItemId);
+  const proof=await readRootPartition(client,{...ids,sourceShipmentItemId:row.root_id,quantity:row.root_qty},locked,true,ids.sourceShipmentItemId,projection);
   requireFact(proof.target.quantity===ids.quantity&&proof.rootId===row.root_id,
     "WMS_DISPATCH_SPLIT_IDENTITY_CHANGED","Selected member quantity or root changed");
   return {...proof,rootId:row.root_id};
+}
+
+/** Only the explicit historical header projection owner can use this proof;
+ * it authorizes no inventory or provider operation. Ordinary dispatch keeps
+ * its shipped-header requirement. */
+export async function assertQueuedSplitProjectionMember(
+  client: Parameters<CanonicalClaimDispatchSourceOwner["lockDispatchSource"]>[0]["client"],
+  ids: {sourceShipmentItemId:number;orderItemId:number;productVariantId:number;quantity:number},
+  locked:boolean,projection:QueuedSplitProjectionContext,
+) {
+  return readHistoricalPartitionMember(client,ids,locked,projection);
 }

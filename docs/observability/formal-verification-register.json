@@ -644,7 +644,7 @@
               "caseName": "uses current configured source when the request omitted it"
             }
           ],
-          "remainingProof": "Verify one actual same-warehouse configured reserve/pick pair after normal operator approval, a natural replenishment transfer and exact pick receipt under its designated source, and independently confirm no unrelated availability/cost changes. Bounded model and synthetic database fixtures do not establish production acceptance."
+          "remainingProof": "If the optional fixed feeder mapping is actually configured, verify a real same-warehouse reserve/pick pair and its guarded movement receipt. Existing rule-based case-break and reserve-to-pick executions do not require a fixed mapping; pallet-drop and interwarehouse transfers have separate workflow evidence."
         }
       ]
     },
@@ -796,6 +796,46 @@
             }
           ],
           "remainingProof": "Read-only exact deployed previews of complete shipped partitions; separately authorize each bounded historical repair and verify every receipt, picked conservation, and unchanged exposure. Queued/held, returned, adjusted, ambiguous partitions remain separate."
+        },
+        {
+          "invariant": "Explicit mixed-package header projection requires one exact queued split child and its already shipped reviewed duplicate-order-key root; full current physical partition, commercial quantity, exact label and confirmed parked duplicate-key evidence must be proved under a fresh hash, without changing custody, costs or provider work.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/inventory-availability-dispatch-source-command.integration.test.ts",
+              "caseName": "projects an explicit mixed package with one exact queued split child and reviewed shipped root"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/inventory-availability-dispatch-source-command.integration.test.ts",
+              "caseName": "rechecks the split header projection hash under the apply transaction"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/historical-split-header-projection/HistoricalSplitHeaderProjection.tla",
+              "configuration": "verification/historical-split-header-projection/HistoricalSplitHeaderProjection.cfg",
+              "caseName": "NoUnprovedProjection"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/historical-split-header-projection/HistoricalSplitHeaderProjection.tla",
+              "configuration": "verification/historical-split-header-projection/HistoricalSplitHeaderProjection.cfg",
+              "caseName": "FreshReview"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/historical-split-header-projection/HistoricalSplitHeaderProjection.tla",
+              "configuration": "verification/historical-split-header-projection/HistoricalSplitHeaderProjection.cfg",
+              "caseName": "HeaderOnly"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/historical-split-header-projection/HistoricalSplitHeaderProjection.tla",
+              "configuration": "verification/historical-split-header-projection/HistoricalSplitHeaderProjection.cfg",
+              "caseName": "OneReceipt"
+            }
+          ],
+          "remainingProof": "Preview only exact current historical mixed-package candidates on the deployed artifact; apply only separately approved header status repairs and independently reconcile resulting picked custody."
         },
         {
           "invariant": "A duplicate-order-key-reviewed historical partition root can be retained only after exact current ShipStation mapping proof on that root, including when a child is selected. Reviewed children, other review reasons, and changed reviewed mappings are rejected; ordinary dispatch remains strict.",

@@ -799,6 +799,59 @@
       "configuration": "verification/designated-replenishment-feeder/edit-frozen.cfg",
       "expected": "violation",
       "invariant": "NoChangeWhileFrozen"
+    },
+    {
+      "model": "verification/historical-split-header-projection/HistoricalSplitHeaderProjection.tla",
+      "configuration": "verification/historical-split-header-projection/HistoricalSplitHeaderProjection.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/historical-split-header-projection/HistoricalSplitHeaderProjection.tla",
+      "configuration": "verification/historical-split-header-projection/ignore-root.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedProjection"
+    },
+    {
+      "model": "verification/historical-split-header-projection/HistoricalSplitHeaderProjection.tla",
+      "configuration": "verification/historical-split-header-projection/ignore-link.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedProjection"
+    },
+    {
+      "model": "verification/historical-split-header-projection/HistoricalSplitHeaderProjection.tla",
+      "configuration": "verification/historical-split-header-projection/ignore-commercial.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedProjection"
+    },
+    {
+      "model": "verification/historical-split-header-projection/HistoricalSplitHeaderProjection.tla",
+      "configuration": "verification/historical-split-header-projection/ignore-carrier.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedProjection"
+    },
+    {
+      "model": "verification/historical-split-header-projection/HistoricalSplitHeaderProjection.tla",
+      "configuration": "verification/historical-split-header-projection/ignore-partition.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedProjection"
+    },
+    {
+      "model": "verification/historical-split-header-projection/HistoricalSplitHeaderProjection.tla",
+      "configuration": "verification/historical-split-header-projection/ignore-stale.cfg",
+      "expected": "violation",
+      "invariant": "FreshReview"
+    },
+    {
+      "model": "verification/historical-split-header-projection/HistoricalSplitHeaderProjection.tla",
+      "configuration": "verification/historical-split-header-projection/change-owner.cfg",
+      "expected": "violation",
+      "invariant": "HeaderOnly"
+    },
+    {
+      "model": "verification/historical-split-header-projection/HistoricalSplitHeaderProjection.tla",
+      "configuration": "verification/historical-split-header-projection/duplicate-receipt.cfg",
+      "expected": "violation",
+      "invariant": "OneReceipt"
     }
   ]
 }
