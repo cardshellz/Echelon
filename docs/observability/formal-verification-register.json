@@ -898,7 +898,7 @@
           "remainingProof": "Verify actual exact history wait job attempts remain stable after ordinary deployed sweeps and eligible status capture continues; a real history reopen or invalidation must allow ordinary resumption without forced provider activity."
         },
         {
-          "invariant": "Explicit historical post-shipment partial-refund custody requires the exact cancelled original, independently matched physical package and empty combined header, complete source partition, actual carrier occurrence before the refund or independently documented exact delivery after the refund, and line-attributable refund on other lines. Under a fresh hash settle only the unaffected picked line, preserving the historical cancellation, refund, warehouse headers, physical stock, reservations, COGS, carrier command and channel exposure.",
+          "invariant": "Explicit historical custody requires the exact cancelled original, empty combined header, whole matched package, credible carrier occurrence before refund or exact confirmed later delivery, and refund attributed to other lines. A fresh hash permits only unaffected picked custody settlement, preserving cancellations, refunds, headers, stock, reservations, COGS, carrier commands and channel exposure.",
           "evidence": [
             {
               "kind": "postgres",
@@ -914,6 +914,11 @@
               "kind": "postgres",
               "file": "server/modules/inventory-planning/__tests__/integration/inventory-availability-dispatch-source-command.integration.test.ts",
               "caseName": "post-refund cancelled source revalidates exact proof before apply"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/inventory-availability-dispatch-source-command.integration.test.ts",
+              "caseName": "settles later-delivered unaffected post-refund source with no new provider work"
             },
             {
               "kind": "bounded_model",
