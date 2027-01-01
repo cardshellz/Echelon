@@ -102,8 +102,12 @@ test(
       const payloads: any[] = [],
         errors: string[] = [];
       let duringSend: (() => Promise<void>) | undefined;
+      // Outbox triggers schedule work with the actual PostgreSQL clock.
+      // Anchor the simulated delivery clock just beyond the seeded rows, not
+      // to a calendar date that turns every newly queued row into future work.
+      const dbNow = (await pool.query<{ now: Date }>("SELECT clock_timestamp() AS now")).rows[0].now;
       let lease = 0,
-        now = new Date("2027-01-01T00:00:00Z"),
+        now = new Date(dbNow.getTime() + 60_000),
         fail = false;
       const tick = createArchonOrderDelivery({
         pool,
