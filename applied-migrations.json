@@ -635,6 +635,7 @@
   "900000097000022670001_current_short_pick_receipts.sql",
   "900000098000022870001_channel_writeback_scan_checkpoint.sql",
   "900000099000022980001_historical_shipment_projection_receipts.sql",
+  "900000100000023050001_designated_replenishment_feeder_guard.sql",
   "backfill-order-lines.sql",
   "backfill-stub-lines.sql"
 ]
