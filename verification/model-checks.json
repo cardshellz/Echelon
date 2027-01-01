@@ -852,6 +852,83 @@
       "configuration": "verification/historical-split-header-projection/duplicate-receipt.cfg",
       "expected": "violation",
       "invariant": "OneReceipt"
+    },
+    {
+      "model": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.tla",
+      "configuration": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.tla",
+      "configuration": "verification/historical-post-refund-custody/ignore-explicit.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedCustody"
+    },
+    {
+      "model": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.tla",
+      "configuration": "verification/historical-post-refund-custody/ignore-chronology.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedCustody"
+    },
+    {
+      "model": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.tla",
+      "configuration": "verification/historical-post-refund-custody/ignore-package.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedCustody"
+    },
+    {
+      "model": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.tla",
+      "configuration": "verification/historical-post-refund-custody/ignore-carrier.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedCustody"
+    },
+    {
+      "model": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.tla",
+      "configuration": "verification/historical-post-refund-custody/ignore-unaffected.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedCustody"
+    },
+    {
+      "model": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.tla",
+      "configuration": "verification/historical-post-refund-custody/ignore-neutral.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedCustody"
+    },
+    {
+      "model": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.tla",
+      "configuration": "verification/historical-post-refund-custody/ignore-stale.cfg",
+      "expected": "violation",
+      "invariant": "FreshReview"
+    },
+    {
+      "model": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.tla",
+      "configuration": "verification/historical-post-refund-custody/change-owner.cfg",
+      "expected": "violation",
+      "invariant": "NoOwnerChange"
+    },
+    {
+      "model": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.tla",
+      "configuration": "verification/historical-post-refund-custody/consume-refunded.cfg",
+      "expected": "violation",
+      "invariant": "NoRefundedCustodyChange"
+    },
+    {
+      "model": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.tla",
+      "configuration": "verification/historical-post-refund-custody/duplicate-receipt.cfg",
+      "expected": "violation",
+      "invariant": "OneReceipt"
+    },
+    {
+      "model": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.tla",
+      "configuration": "verification/historical-post-refund-custody/ignore-carrier-time.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedCustody"
+    },
+    {
+      "model": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.tla",
+      "configuration": "verification/historical-post-refund-custody/ignore-delivery-if-late.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedCustody"
     }
   ]
 }
