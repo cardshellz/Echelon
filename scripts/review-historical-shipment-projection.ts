@@ -8,7 +8,7 @@ export function parseHistoricalProjectionFlags(argv:readonly string[]){
   for(const flag of argv){
     const p=flag.indexOf("="),key=p===-1?flag:flag.slice(0,p);
     if(map.has(key))fail();
-    if(key==="--dry-run"||key==="--execute"){if(p!==-1)fail();map.set(key,"true");continue}
+    if(key==="--dry-run"||key==="--execute"||key==="--split-child-projection"){if(p!==-1)fail();map.set(key,"true");continue}
     if(p<0||!["--shipment-id","--label-id","--actor","--reason","--review-hash"].includes(key)||!flag.slice(p+1).trim())fail();
     map.set(key,flag.slice(p+1).trim());
   }
@@ -19,11 +19,11 @@ export function parseHistoricalProjectionFlags(argv:readonly string[]){
   if(!/^[1-9][0-9]*$/.test(ship)||!/^[1-9][0-9]*$/.test(label)||!Number.isSafeInteger(shipmentId)||shipmentId>2147483647||
     !Number.isSafeInteger(labelId)||!actor||actor.length>200||!reason||reason.length>500||
     (execute&&!/^[a-f0-9]{64}$/.test(reviewHash??""))||(!execute&&reviewHash!==undefined))fail();
-  return {help:false as const,input:{shipmentId,labelId,actor,reason},reviewHash};
+  return {help:false as const,input:{shipmentId,labelId,actor,reason,...(map.has("--split-child-projection")?{splitChildProjection:true as const}:{})},reviewHash};
 }
 async function main(args:readonly string[]){
   const flags=parseHistoricalProjectionFlags(args);
-  if(flags.help){console.log("Usage: tsx scripts/review-historical-shipment-projection.ts --dry-run --shipment-id=N --label-id=N --actor=TEXT --reason=TEXT; execute requires --execute --review-hash=HASH");return}
+  if(flags.help){console.log("Usage: tsx scripts/review-historical-shipment-projection.ts --dry-run --shipment-id=N --label-id=N --actor=TEXT --reason=TEXT [--split-child-projection]; execute requires --execute --review-hash=HASH");return}
   const {pool}=await import("../server/db");
   try{
     const {ReviewedHistoricalShipmentProjectionRepository}=await import("../server/modules/wms/cutover-and-dispatch.api");

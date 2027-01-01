@@ -1082,6 +1082,104 @@ await real.query(migration);
       pushes:(await pool.query("SELECT * FROM oms.channel_fulfillment_pushes ORDER BY id")).rows,
       receipts:(await pool.query("SELECT * FROM wms.historical_shipment_projection_receipts")).rows};
   }
+  const splitProjectionInput={shipmentId:91,labelId:1001,actor:"warehouse-audit",reason:"reviewed split child package",splitChildProjection:true as const};
+  async function queuedSplitProjectionFixture(){
+    await unpostedPartitionFixture();
+    // Reduce the existing three-part fixture to the exact two-part structure
+    // observed in the legacy duplicate-order-key incident.
+    await pool.query(`DELETE FROM oms.package_allocation_commercial_fulfillment_activations WHERE id=1408;
+      DELETE FROM oms.channel_fulfillment_push_items WHERE id=1406;
+      DELETE FROM oms.channel_fulfillment_pushes WHERE id=1404;
+      DELETE FROM wms.carrier_tracking_event_matches WHERE id=1302;
+      DELETE FROM wms.carrier_dispatch_commands WHERE id=1202;
+      DELETE FROM wms.carrier_tracking_events WHERE id=1102;
+      DELETE FROM wms.shipping_provider_label_links WHERE shipping_provider_label_id=1002;
+      DELETE FROM wms.shipping_provider_labels WHERE id=1002;
+      DELETE FROM wms.physical_shipment_items WHERE id=702;
+      DELETE FROM wms.physical_shipments WHERE id=720;
+      DELETE FROM wms.package_allocation_entries WHERE id=224;
+      DELETE FROM wms.package_allocation_package_bindings WHERE id=223;
+      DELETE FROM wms.outbound_shipment_items WHERE id=103;
+      DELETE FROM wms.outbound_shipments WHERE id=92;
+      UPDATE wms.outbound_shipment_items SET qty=3 WHERE id=101;
+      UPDATE wms.physical_shipment_items SET quantity_shipped=3 WHERE id=703;
+      UPDATE wms.package_allocation_entries SET quantity=3 WHERE id IN (204,234);
+      UPDATE oms.channel_fulfillment_push_items SET quantity_pushed=3 WHERE id=1401;
+      UPDATE wms.outbound_shipments SET requires_review=true,review_reason='shipstation_duplicate_order_key_repaired',
+        shipping_engine='shipstation',shipstation_order_id=998,engine_order_ref='998' WHERE id=90;
+      UPDATE wms.outbound_shipments SET status='queued',tracking_number=NULL,shipping_engine='shipstation',
+        shipstation_order_id=999,engine_order_ref='999' WHERE id=91;
+      UPDATE wms.physical_shipments SET carrier='ups',service_code='ground',ship_date='2026-12-01T09:00:00Z';
+      UPDATE wms.shipping_provider_labels SET provider_order_id='999',carrier='ups',service_code='ground' WHERE id=1001;
+      INSERT INTO wms.shipping_provider_label_links(shipping_provider_label_id,legacy_wms_shipment_id,source)
+        VALUES(1001,90,'legacy_provider_order_key');
+      UPDATE wms.carrier_dispatch_commands SET result_evidence='{"sourceCode":"23505"}' WHERE id=1201;
+      UPDATE oms.channel_fulfillment_pushes SET physical_shipment_id=710 WHERE id=1403;
+      -- The same package also has a complete, ordinary source on a different
+      -- line; the entire package must be proved, not just the split member.
+      INSERT INTO wms.order_items(id,order_id,product_id,quantity,picked_quantity,fulfilled_quantity,status,on_hold,requires_shipping,oms_order_line_id)
+        VALUES(72,70,105,1,1,1,'completed',false,1,801);
+      INSERT INTO oms.oms_order_lines(id,order_id,product_variant_id,authority_fulfillable_quantity,fulfillment_status,cancelled_quantity,refunded_quantity)
+        VALUES(801,900,105,1,'fulfilled',0,0);
+      INSERT INTO wms.outbound_shipment_items(id,shipment_id,order_item_id,product_variant_id,qty,from_location_id,tracking_id)
+        VALUES(104,91,72,105,1,50,'12346');
+      INSERT INTO wms.package_allocation_source_lines VALUES(209,104,1,72,105,'customer_fulfillment',NULL,NULL,301);
+      INSERT INTO wms.package_allocation_group_source_lines VALUES(201,209);
+      INSERT INTO wms.package_allocation_entries VALUES(254,205,201,209,213,1,'primary_transfer','package',1001,'stable-ordinary','entry-ordinary'),
+        (255,206,201,209,213,1,'primary_transfer','package',1001,'stable-ordinary','entry-ordinary');
+      INSERT INTO wms.physical_shipment_items(id,physical_shipment_id,package_allocation_entry_id,shipment_request_item_id,wms_order_item_id,product_variant_id,quantity_shipped)
+        VALUES(704,710,254,301,72,105,1);`);
+  }
+  it("projects an explicit mixed package with one exact queued split child and reviewed shipped root",async()=>{
+    await queuedSplitProjectionFixture();
+    const guard=vi.fn(async()=>undefined), fence=vi.fn(async()=>guard);
+    const repo=new ReviewedHistoricalShipmentProjectionRepository(pool,fence);
+    const before=await projectionSnapshot();
+    const {splitChildProjection: _split,...ordinary}=splitProjectionInput;
+    await expect(repo.run(ordinary)).rejects.toMatchObject({code:"HISTORICAL_PROJECTION_SOURCE_UNPROVEN"});
+    const preview=await repo.run(splitProjectionInput);
+    expect(preview.status).toBe("ready");
+    expect(preview).toMatchObject({status:"ready",proof:{policy:"historical_split_child_header_projection_v1",members:[
+      {source_id:102,physical_item_id:"701",quantity:2},{source_id:104,physical_item_id:"704",quantity:1}]}});
+    expect(await projectionSnapshot()).toEqual(before);
+    await expect(repo.run(splitProjectionInput,preview.reviewHash)).resolves.toMatchObject({status:"projected",shipmentId:91});
+    const after=await projectionSnapshot();
+    expect(after.header[0]).toEqual(before.header[0]);
+    expect(after.header[1]).toMatchObject({status:"shipped",tracking_number:"TRACK2",external_fulfillment_id:"shipstation_shipment:12346"});
+    expect(after.custody).toEqual(before.custody);expect(after.physical).toEqual(before.physical);
+    expect(after.commands).toEqual(before.commands);expect(after.pushes).toEqual(before.pushes);
+    expect(guard).toHaveBeenCalledOnce();expect(after.receipts).toHaveLength(1);
+    await expect(repo.run(splitProjectionInput,preview.reviewHash)).resolves.toMatchObject({status:"already_projected"});
+    await expect(repo.run(ordinary,preview.reviewHash)).rejects.toMatchObject({code:"HISTORICAL_PROJECTION_RECEIPT_CONFLICT"});
+  });
+  it("rechecks the split header projection hash under the apply transaction",async()=>{
+    await queuedSplitProjectionFixture();
+    const repo=new ReviewedHistoricalShipmentProjectionRepository(pool,async()=>async()=>undefined);
+    const ready=await repo.run(splitProjectionInput);
+    expect(ready.status).toBe("ready");
+    await pool.query("UPDATE wms.outbound_shipments SET tracking_url='https://example.invalid/new' WHERE id=91");
+    const before=await projectionSnapshot();
+    await expect(repo.run(splitProjectionInput,ready.reviewHash)).rejects.toMatchObject({code:"HISTORICAL_PROJECTION_REVIEW_CHANGED"});
+    expect(await projectionSnapshot()).toEqual(before);
+  });
+  it.each([
+    ["root not reviewed","UPDATE wms.outbound_shipments SET requires_review=false WHERE id=90","HISTORICAL_PROJECTION_SPLIT_UNPROVEN"],
+    ["root not shipped","UPDATE wms.outbound_shipments SET status='queued' WHERE id=90","HISTORICAL_PROJECTION_SPLIT_UNPROVEN"],
+    ["competing exact physical link","UPDATE wms.shipping_provider_label_links SET source='legacy_provider_physical_identity' WHERE shipping_provider_label_id=1001 AND legacy_wms_shipment_id=90","HISTORICAL_PROJECTION_LABEL_UNPROVEN"],
+    ["wrong commercial quantity","UPDATE oms.oms_order_lines SET authority_fulfillable_quantity=4 WHERE id=800","HISTORICAL_PROJECTION_COMMERCIAL_UNPROVEN"],
+    ["missing provider identity","UPDATE wms.outbound_shipments SET external_fulfillment_id=NULL WHERE id=91","HISTORICAL_PROJECTION_PACKAGE_UNPROVEN"],
+    ["missing source identity","UPDATE wms.outbound_shipment_items SET tracking_id=NULL WHERE id=104","HISTORICAL_PROJECTION_SOURCE_UNPROVEN"],
+    ["missing provider order","UPDATE wms.shipping_provider_labels SET provider_order_id=NULL WHERE id=1001","HISTORICAL_PROJECTION_LABEL_UNPROVEN"],
+    ["different error","UPDATE wms.carrier_dispatch_commands SET result_evidence='{}' WHERE id=1201","HISTORICAL_PROJECTION_CARRIER_UNPROVEN"],
+    ["extra physical source","INSERT INTO wms.physical_shipment_items(id,physical_shipment_id,legacy_wms_shipment_item_id,wms_order_item_id,product_variant_id,quantity_shipped) VALUES(705,700,102,71,105,1)","WMS_DISPATCH_SPLIT_IDENTITY_CHANGED"],
+    ["carrier unconfirmed","UPDATE wms.carrier_tracking_events SET dispatch_evidence='not_confirmed' WHERE id=1101","WMS_DISPATCH_SPLIT_CARRIER_PROOF_REQUIRED"],
+  ])("refuses split projection: %s",async(_name,patch,code)=>{
+    await queuedSplitProjectionFixture();await pool.query(patch);
+    const before=await projectionSnapshot();
+    const repo=new ReviewedHistoricalShipmentProjectionRepository(pool,async()=>async()=>undefined);
+    await expect(repo.run(splitProjectionInput)).rejects.toMatchObject({code});
+    expect(await projectionSnapshot()).toEqual(before);
+  });
   it.each([false,true])("projects only the complete historical header, allocation=%s",async(allocated)=>{
     await queuedProjectionFixture(allocated);
     const fenceCheck=vi.fn(async()=>undefined);const fence=vi.fn(async()=>fenceCheck);
