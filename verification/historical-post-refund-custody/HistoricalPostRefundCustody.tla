@@ -1,7 +1,7 @@
 ------------------- MODULE HistoricalPostRefundCustody -------------------
 EXTENDS Naturals, FiniteSets
 CONSTANT Fault
-Required == {"explicit", "chronology", "package", "carrier", "unaffected", "neutral"}
+Required == {"explicit", "chronology", "package", "carrier", "carrier-time", "delivery-if-late", "unaffected", "neutral"}
 VARIABLES facts, version, reviewed, reviewFacts, reviewVersion,
           settled, receipts, validAtApply, freshAtApply, ownerChanged,
           picked, consumed, refundedPicked
@@ -17,6 +17,8 @@ Gate == Valid
         \/ (Fault="ignore-chronology" /\ Required\{"chronology"} \subseteq facts)
         \/ (Fault="ignore-package" /\ Required\{"package"} \subseteq facts)
         \/ (Fault="ignore-carrier" /\ Required\{"carrier"} \subseteq facts)
+        \/ (Fault="ignore-carrier-time" /\ Required\{"carrier-time"} \subseteq facts)
+        \/ (Fault="ignore-delivery-if-late" /\ Required\{"delivery-if-late"} \subseteq facts)
         \/ (Fault="ignore-unaffected" /\ Required\{"unaffected"} \subseteq facts)
         \/ (Fault="ignore-neutral" /\ Required\{"neutral"} \subseteq facts)
 Fresh == reviewFacts=facts /\ reviewVersion=version

@@ -917,6 +917,18 @@
       "configuration": "verification/historical-post-refund-custody/duplicate-receipt.cfg",
       "expected": "violation",
       "invariant": "OneReceipt"
+    },
+    {
+      "model": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.tla",
+      "configuration": "verification/historical-post-refund-custody/ignore-carrier-time.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedCustody"
+    },
+    {
+      "model": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.tla",
+      "configuration": "verification/historical-post-refund-custody/ignore-delivery-if-late.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedCustody"
     }
   ]
 }

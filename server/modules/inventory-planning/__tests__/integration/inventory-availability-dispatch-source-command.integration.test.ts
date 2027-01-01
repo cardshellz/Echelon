@@ -484,9 +484,24 @@ describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owne
       INSERT INTO wms.shipping_provider_label_links(shipping_provider_label_id,legacy_wms_shipment_id,source,physical_shipment_id,shipping_engine_order_id)
         VALUES(1000,90,'legacy_provider_order_key',NULL,NULL),(1000,92,'legacy_provider_physical_identity',NULL,NULL),
           (1000,NULL,'provider_physical_identity',700,NULL),(1000,NULL,'provider_order_identity',NULL,7000);
-      UPDATE wms.carrier_tracking_events SET event_hash=repeat('d',64);
-      UPDATE wms.carrier_dispatch_commands SET status='review_required',source='carrier_tracking_reconciler',
+      ALTER TABLE wms.carrier_tracking_events ADD COLUMN IF NOT EXISTS event_occurred_at timestamptz,
+        ADD COLUMN IF NOT EXISTS event_time_source text,ADD COLUMN IF NOT EXISTS canonical_status text,
+        ADD COLUMN IF NOT EXISTS actual_delivery_at timestamptz,ADD COLUMN IF NOT EXISTS received_at timestamptz;
+      ALTER TABLE wms.carrier_dispatch_commands ADD COLUMN IF NOT EXISTS dispatch_occurred_at timestamptz;
+      UPDATE wms.carrier_tracking_events SET event_hash=repeat('d',64),event_time_source='carrier_event',canonical_status='in_transit',
+        event_occurred_at=(SELECT refunded_at-interval '30 minutes' FROM oms.oms_orders WHERE id=900),
+        received_at=(SELECT refunded_at-interval '29 minutes' FROM oms.oms_orders WHERE id=900);
+      UPDATE wms.carrier_dispatch_commands SET dispatch_occurred_at=(SELECT event_occurred_at FROM wms.carrier_tracking_events WHERE id=1100),
+        status='review_required',source='carrier_tracking_reconciler',
         last_error_code='CARRIER_DISPATCH_PACKAGE_NOT_RESOLVED',lease_owner=NULL,lease_expires_at=NULL;`);
+  }
+  async function seedPostRefundLaterDelivery(targetPool=pool) {
+    await targetPool.query(`UPDATE wms.carrier_tracking_events SET event_occurred_at=(SELECT refunded_at+interval '1 hour' FROM oms.oms_orders),
+        received_at=(SELECT refunded_at+interval '2 hours' FROM oms.oms_orders);
+      UPDATE wms.carrier_dispatch_commands SET dispatch_occurred_at=(SELECT event_occurred_at FROM wms.carrier_tracking_events);
+      INSERT INTO wms.carrier_tracking_events(id,dispatch_evidence,normalized_tracking_number,event_hash,event_time_source,canonical_status,event_occurred_at,actual_delivery_at,received_at)
+        SELECT 1101,'confirmed','TRACK1',repeat('f',64),'carrier_event','delivered',refunded_at+interval '2 days',refunded_at+interval '2 days',refunded_at+interval '3 days' FROM oms.oms_orders WHERE id=900;
+      INSERT INTO wms.carrier_tracking_event_matches VALUES(1301,1101,1000,'matched',NOW());`);
   }
   async function fullPublicationFixture(mode: string) {
     const db = await createInventoryCutoverTestDatabase(databaseUrl, disposable, cutoverCompositionBaseSql);
@@ -639,7 +654,7 @@ await real.query(migration);
           .toEqual([{variant_qty:10,reserved_qty:4,picked_qty:3}]);
         return;
       }
-      if (mode==="custody-only-partial-refund"||mode==="custody-only-post-refund-cancelled") {
+      if (mode==="custody-only-partial-refund"||mode==="custody-only-post-refund-cancelled"||mode==="custody-only-post-refund-delivered-later") {
         await real.query(historicalReturnEvidenceSql);
         await real.query(historicalRefundAttributionSql);
         // Full production publication stack, a whole source and a separate
@@ -655,8 +670,9 @@ await real.query(migration);
           INSERT INTO returns.return_cases VALUES(1,900);
           INSERT INTO returns.return_case_items VALUES(1,1,801,72);`);
         await real.query(historicalRefundAttributionSeedSql);
-        const postRefundCancelledSource=mode==="custody-only-post-refund-cancelled";
+        const postRefundCancelledSource=mode!=="custody-only-partial-refund";
         if(postRefundCancelledSource)await seedPostRefundCancelled(real);
+        if(mode==="custody-only-post-refund-delivered-later")await seedPostRefundLaterDelivery(real);
         const base={...flags,custodyOnly:true,postRefundCancelledSource};
         const fullTool=createHistoricalDispatchTool(real);
         const review=await fullTool.run(base);
@@ -764,6 +780,7 @@ await real.query(migration);
   }
   it.each(["strict","custody-only-stale-desired","custody-only-blocked-mapping","custody-only-partial-refund"])("settles exact historical custody with no new provider work (%s)", fullPublicationFixture,60_000);
   it("settles post-refund cancelled source with no new provider work",()=>fullPublicationFixture("custody-only-post-refund-cancelled"),60_000);
+  it("settles later-delivered unaffected post-refund source with no new provider work",()=>fullPublicationFixture("custody-only-post-refund-delivered-later"),60_000);
   it("settles sibling historical custody through the real publication fence without changing correction or carrier command",()=>fullPublicationFixture("custody-only-sibling-correction"),60_000);
   it("settles an exact fully shipped partition member at a time with conservation and real publication fence",()=>fullPublicationFixture("custody-only-partition-member"),60_000);
   it("settles a proven duplicate-order-key reviewed root partition without clearing review or changing other owners",()=>fullPublicationFixture("custody-only-partition-member-reviewed-root"),60_000);
@@ -1030,6 +1047,9 @@ await real.query(migration);
     ["package sibling quantity mismatch","UPDATE wms.physical_shipment_items SET quantity_shipped=2 WHERE id=702","HISTORICAL_POST_REFUND_SOURCE_UNPROVEN"],
     ["competing current source","UPDATE wms.outbound_shipments SET status='queued' WHERE id=91","HISTORICAL_POST_REFUND_SOURCE_UNPROVEN"],
     ["carrier event not confirmed","UPDATE wms.carrier_tracking_events SET dispatch_evidence='unknown'","HISTORICAL_POST_REFUND_SOURCE_UNPROVEN"],
+    ["label-date fallback instead of carrier occurrence","UPDATE wms.carrier_tracking_events SET event_time_source='ship_date'","HISTORICAL_POST_REFUND_SOURCE_UNPROVEN"],
+    ["command timestamp disagrees with carrier occurrence","UPDATE wms.carrier_dispatch_commands SET dispatch_occurred_at=dispatch_occurred_at+interval '1 second'","HISTORICAL_POST_REFUND_SOURCE_UNPROVEN"],
+    ["first confirmation after refund without proven delivery","UPDATE wms.carrier_tracking_events SET event_occurred_at=(SELECT refunded_at+interval '1 hour' FROM oms.oms_orders),received_at=(SELECT refunded_at+interval '2 hours' FROM oms.oms_orders); UPDATE wms.carrier_dispatch_commands SET dispatch_occurred_at=(SELECT event_occurred_at FROM wms.carrier_tracking_events)","HISTORICAL_POST_REFUND_SOURCE_UNPROVEN"],
     ["carrier live lease","UPDATE wms.carrier_dispatch_commands SET lease_owner='worker',lease_expires_at=NOW()+interval '1 hour'","HISTORICAL_POST_REFUND_SOURCE_UNPROVEN"],
     ["different command reason","UPDATE wms.carrier_dispatch_commands SET last_error_code='CARRIER_DISPATCH_APPLICATION_FAILED'","HISTORICAL_POST_REFUND_SOURCE_UNPROVEN"],
     ["target refund","UPDATE oms.oms_order_lines SET refunded_quantity=1 WHERE id=800","HISTORICAL_DISPATCH_COMMERCIAL_CONFLICT"],
@@ -1040,6 +1060,16 @@ await real.query(migration);
     const before=await projectionSnapshot();
     await expect(tool().run(postRefundFlags)).rejects.toMatchObject({code});
     expect(await projectionSnapshot()).toEqual(before);
+  });
+  it("post-refund cancelled source distinguishes a label date from later confirmed actual delivery",async()=>{
+    await postRefundCancelledFixture();
+    await seedPostRefundLaterDelivery();
+    const before=await projectionSnapshot();
+    expect(await tool().run(postRefundFlags)).toMatchObject({status:"ready",reviewedPostRefundCancelledSource:{chronology:{
+      kind:"carrier_confirmed_after_refund_and_delivered",deliveredEvidence:[expect.objectContaining({event_id:"1101"})]}}});
+    expect(await projectionSnapshot()).toEqual(before);
+    await pool.query("UPDATE wms.carrier_tracking_events SET event_time_source='ship_date' WHERE id=1101");
+    await expect(tool().run(postRefundFlags)).rejects.toMatchObject({code:"HISTORICAL_POST_REFUND_SOURCE_UNPROVEN"});
   });
   it("post-refund cancelled source accepts only an exact complete canonical request link",async()=>{
     await postRefundCancelledFixture();

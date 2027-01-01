@@ -113,7 +113,8 @@ export async function readHistoricalPostRefundSource(client:Client, ids:ExactSou
     && links.filter(x=>x.source==="provider_order_identity"&&isEngine(x)).length===1
     && links.filter(x=>x.source==="canonical_request_identity"&&isRequest(x)).length===links.length-4,
     "Every label link must resolve to the exact cancelled source, empty combined header or physical package");
-  const carrier=(await client.query(`SELECT command.id::text AS command_id,event.id::text AS event_id,event.event_hash,matched.id::text AS match_id
+  const carrier=(await client.query(`SELECT command.id::text AS command_id,event.id::text AS event_id,event.event_hash,matched.id::text AS match_id,
+      event.event_occurred_at,event.event_time_source,event.received_at,command.dispatch_occurred_at
     FROM wms.shipping_provider_labels label
     JOIN wms.carrier_dispatch_commands command ON command.shipping_provider_label_id=label.id
     JOIN wms.carrier_tracking_events event ON event.id=command.carrier_tracking_event_id
@@ -121,8 +122,36 @@ export async function readHistoricalPostRefundSource(client:Client, ids:ExactSou
     WHERE label.id=$1 AND command.status='review_required' AND command.source='carrier_tracking_reconciler'
       AND command.last_error_code='CARRIER_DISPATCH_PACKAGE_NOT_RESOLVED' AND command.lease_owner IS NULL AND command.lease_expires_at IS NULL
       AND event.dispatch_evidence='confirmed' AND event.event_hash ~ '^[a-f0-9]{64}$' AND event.normalized_tracking_number=label.normalized_tracking_number
+      AND event.event_time_source='carrier_event' AND event.event_occurred_at IS NOT NULL AND event.event_occurred_at<=event.received_at
+      AND command.dispatch_occurred_at=event.event_occurred_at
       AND matched.id=(SELECT latest.id FROM wms.carrier_tracking_event_matches latest WHERE latest.carrier_tracking_event_id=event.id ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1)
     LIMIT 2${locked?" FOR UPDATE OF label,event,command":""}`,[scope.label_id])).rows;
-  need(carrier.length===1,"The exact current matched carrier event must own a parked unresolved-package command");
-  return {policy:"historical_post_refund_cancelled_source_v1" as const,scope,members,links,carrier:carrier[0] as ReviewedPostRefundCarrier};
+  need(carrier.length===1,"The exact current matched carrier event with credible occurrence time must own a parked unresolved-package command");
+  // A label's ship date is not carrier possession. Actual confirmed custody may
+  // precede the refund OR the unaffected package may have been delivered later.
+  // For the latter, require independently matched actual delivery, not only an
+  // in-transit scan or a scheduled label date. Neither chronology changes the
+  // caller's strict unaffected commercial line/return/refund proof.
+  const beforeRefund=new Date(carrier[0].event_occurred_at).getTime()<new Date(scope.cancelled_at).getTime();
+  let deliveredEvidence:Record<string,unknown>[]=[];
+  if(!beforeRefund){
+    deliveredEvidence=(await client.query(`SELECT event.id::text AS event_id,event.event_hash,matched.id::text AS match_id,
+        event.event_occurred_at,event.event_time_source,event.actual_delivery_at,event.received_at
+      FROM wms.shipping_provider_labels label
+      JOIN wms.carrier_tracking_event_matches matched ON matched.shipping_provider_label_id=label.id AND matched.match_status='matched'
+      JOIN wms.carrier_tracking_events event ON event.id=matched.carrier_tracking_event_id
+      WHERE label.id=$1 AND label.label_status='active' AND label.voided_at IS NULL
+        AND event.normalized_tracking_number=label.normalized_tracking_number AND event.event_hash ~ '^[a-f0-9]{64}$'
+        AND event.canonical_status='delivered' AND event.dispatch_evidence='confirmed' AND event.event_time_source='carrier_event'
+        AND event.event_occurred_at=event.actual_delivery_at AND event.event_occurred_at<=event.received_at
+        AND matched.id=(SELECT latest.id FROM wms.carrier_tracking_event_matches latest WHERE latest.carrier_tracking_event_id=event.id ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1)
+      ORDER BY event.id LIMIT 21${locked?" FOR UPDATE OF event":""}`,[scope.label_id])).rows;
+    need(deliveredEvidence.length>0&&deliveredEvidence.length<=20&&
+      new Set(deliveredEvidence.map(e=>new Date(e.actual_delivery_at as Date).getTime())).size===1&&
+      deliveredEvidence.every(e=>new Date(e.actual_delivery_at as Date).getTime()>=new Date(carrier[0].event_occurred_at).getTime()&&
+        new Date(e.actual_delivery_at as Date).getTime()>=new Date(scope.cancelled_at).getTime()),
+      "Carrier possession first confirmed at or after refund requires unambiguous exact actual delivery");
+  }
+  const chronology={kind:beforeRefund?"carrier_confirmed_before_refund":"carrier_confirmed_after_refund_and_delivered",deliveredEvidence};
+  return {policy:"historical_post_refund_cancelled_source_v1" as const,scope,members,links,carrier:carrier[0] as ReviewedPostRefundCarrier,chronology};
 }
