@@ -6,6 +6,7 @@ import { canonicalClaimDispatchCommandSchema, canonicalClaimDispatchEvidenceSche
 import type { CanonicalClaimDispatchSourceOwner } from "../../inventory-planning/inventory-availability-dispatch.port.api";
 import type { CanonicalClaimDispatchSourcePreparationOwner, CanonicalClaimDispatchPreparedSource } from "../../inventory-planning/inventory-availability-dispatch-source-command.port.api";
 import { canonicalClaimDispatchSourceRequestSchema, assertCommittedPartitionSiblingDispatchPg } from "../../inventory-planning/inventory-availability-dispatch-source-command.api";
+import { readHistoricalPostRefundSource, type ReviewedPostRefundCarrier } from "./reviewed-historical-post-refund-source";
 
 const id = z.number().int().positive().max(2_147_483_647);
 const bigintId = z.string().regex(/^[1-9][0-9]{0,18}$/);
@@ -55,7 +56,8 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
   /** Explicit repair mode never activates automatically in the shipment scheduler. */
   constructor(private readonly reviewedHistorical = false,
     private readonly allowHistoricalSiblingWait = false,
-    private readonly allowHistoricalPartitionMember = false) {}
+    private readonly allowHistoricalPartitionMember = false,
+    private readonly allowHistoricalPostRefundCancelledSource = false) {}
 
   async historicalProof(client: Parameters<CanonicalClaimDispatchSourceOwner["lockDispatchSource"]>[0]["client"],
     command: import("@shared/types/inventory-availability-dispatch").CanonicalClaimDispatchCommand, locked: boolean) {
@@ -65,6 +67,11 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
       orderItemId: command.orderItemId, productVariantId: command.productVariantId,
       physicalShipmentItemId: command.physicalShipmentItemId, physicalShipmentId: command.physicalShipmentId,
       quantity: Number(command.quantity) };
+    if (this.allowHistoricalPostRefundCancelledSource) {
+      const postRefundCancelledSource=await readHistoricalPostRefundSource(client,ids,locked);
+      const proof=await assertWholeCarrierConfirmedPhysicalSource(client,ids,locked,true,false,postRefundCancelledSource.carrier);
+      return {...proof,partition:null,shipmentReview:null,postRefundCancelledSource};
+    }
     if (this.allowHistoricalPartitionMember) {
       const proof = await readHistoricalPartitionMember(client, ids, locked);
       requireFact(proof.target.physicalShipmentItemId === command.physicalShipmentItemId && proof.target.physicalShipmentId === command.physicalShipmentId,
@@ -145,7 +152,11 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
       "WMS_DISPATCH_IDENTITY_MISMATCH", "Source shipment belongs to another order");
     await assertShipmentNotRetiredPg(client, command.outboundShipmentId, command.sourceShipmentItemId);
     requireFact(!header.held, "WMS_DISPATCH_HELD", "The source shipment is held");
-    requireFact(header.status === "shipped" && !header.cancelled && !header.voided && (!header.requires_review || this.reviewedHistorical)
+    const postRefundCancelled=this.reviewedHistorical&&this.allowHistoricalPostRefundCancelledSource&&
+      !this.allowHistoricalPartitionMember&&header.status==="cancelled"&&header.cancelled&&!header.requires_review;
+    requireFact(!this.allowHistoricalPostRefundCancelledSource||postRefundCancelled,"WMS_DISPATCH_NOT_AUTHORIZED",
+      "Explicit post-refund repair requires the cancelled historical source");
+    requireFact((postRefundCancelled||(header.status === "shipped" && !header.cancelled && (!header.requires_review || this.reviewedHistorical))) && !header.voided
       && header.shipment_purpose === "customer_fulfillment" && header.replaces_shipment_id === null,
     "WMS_DISPATCH_NOT_AUTHORIZED", "Dispatch requires an unheld, shipped customer source without cancellation, replacement or review");
 
@@ -182,6 +193,8 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
     // the last package. The safe narrow normal and historical slice requires
     // an explicit partition and existing immutable receipts for all siblings.
     let partitioned = false;
+    requireFact(!postRefundCancelled||physicalRows.rows.length===1,"WMS_DISPATCH_PHYSICAL_CONFLICT",
+      "Post-refund repair cannot reconstruct split package custody");
     if (this.reviewedHistorical && this.allowHistoricalPartitionMember) {
       const partition = await readHistoricalPartitionMember(client, {
         sourceShipmentItemId:source.id,orderItemId:item.id,productVariantId:command.productVariantId,quantity:source.qty,
@@ -241,10 +254,13 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
       // hides fully corrected items. Correction reconciliation is a separate path.
       const adjustments = await client.query("SELECT physical_shipment_item_id FROM wms.physical_shipment_item_quantity_adjustments WHERE physical_shipment_item_id=$1::bigint LIMIT 1", [identity.id]);
       requireFact(adjustments.rows.length === 0, "WMS_DISPATCH_PHYSICAL_CORRECTION", "Corrected physical evidence needs explicit inventory reconciliation before dispatch");
-      if (!partitioned && (this.reviewedHistorical || physicalItem.package_allocation_entry_id !== null)) await assertWholeCarrierConfirmedPhysicalSource(client, {
-        sourceShipmentItemId: source.id, orderItemId: item.id, productVariantId: command.productVariantId,
-        physicalShipmentItemId: identity.id, physicalShipmentId: identity.physical_shipment_id, quantity: source.qty,
-      }, locked, this.reviewedHistorical, this.allowHistoricalSiblingWait);
+      if (!partitioned && (this.reviewedHistorical || physicalItem.package_allocation_entry_id !== null)) {
+        const ids={sourceShipmentItemId: source.id, orderItemId: item.id, productVariantId: command.productVariantId,
+          physicalShipmentItemId: identity.id, physicalShipmentId: identity.physical_shipment_id, quantity: source.qty};
+        const postRefundProof=postRefundCancelled?await readHistoricalPostRefundSource(client,ids,locked):undefined;
+        await assertWholeCarrierConfirmedPhysicalSource(client,ids,locked,this.reviewedHistorical,
+          postRefundCancelled?false:this.allowHistoricalSiblingWait,postRefundProof?.carrier);
+      }
       // The ordinary header guard remains fail-closed. Historical mode may
       // settle only independently proven shipped custody, never clear a flag
       // or authorize a provider action. The partition path checks every member.
@@ -311,8 +327,10 @@ export async function assertWholeCarrierConfirmedPhysicalSource(
   client: Parameters<CanonicalClaimDispatchSourceOwner["lockDispatchSource"]>[0]["client"],
   ids: { sourceShipmentItemId: number; orderItemId: number; productVariantId: number;
     physicalShipmentItemId: string; physicalShipmentId: string; quantity: number },
-  locked: boolean, historical: boolean, allowHistoricalSiblingWait = false,
+  locked: boolean, historical: boolean, allowHistoricalSiblingWait = false, postRefundCarrier?:ReviewedPostRefundCarrier,
 ) {
+  requireFact(!postRefundCarrier||(historical&&!allowHistoricalSiblingWait),"WMS_DISPATCH_NOT_AUTHORIZED",
+    "The unresolved-package exception is only for explicitly reviewed post-refund history");
   const physical = (await client.query(`SELECT item.package_allocation_entry_id::text AS entry_id,
       item.label_replacement_source_item_id, item.legacy_wms_shipment_item_id, item.shipment_request_item_id::text,
       package.provider, package.provider_physical_shipment_id, package.tracking_number
@@ -387,7 +405,9 @@ export async function assertWholeCarrierConfirmedPhysicalSource(
   // event of a command waiting on a different line. Normal dispatch, partitions
   // and historical header projection never use this admission path.
   const siblingWait = historical && allowHistoricalSiblingWait;
-  const historicalPredicate = siblingWait
+  const historicalPredicate = postRefundCarrier
+    ? "(command.id=$4::bigint AND event.event_hash=$5 AND command.status='review_required' AND command.source='carrier_tracking_reconciler' AND command.last_error_code='CARRIER_DISPATCH_PACKAGE_NOT_RESOLVED' AND command.lease_owner IS NULL AND command.lease_expires_at IS NULL)"
+    : siblingWait
     ? `(${reviewedHistoricalCarrierCommandPredicate} OR (
         command.status='retry_scheduled' AND command.last_error_code='PICK_CORRECTION_REQUIRED'
         AND command.lease_owner IS NULL AND command.lease_expires_at IS NULL
@@ -412,7 +432,8 @@ export async function assertWholeCarrierConfirmedPhysicalSource(
       AND matched.id=(SELECT current_match.id FROM wms.carrier_tracking_event_matches current_match
         WHERE current_match.carrier_tracking_event_id=event.id ORDER BY current_match.created_at DESC,current_match.id DESC LIMIT 1)
     ORDER BY event.id LIMIT 2${locked ? " FOR UPDATE OF label,event,command" : ""}`,
-  [physical.provider, physical.provider_physical_shipment_id, physical.tracking_number]);
+  [physical.provider, physical.provider_physical_shipment_id, physical.tracking_number,
+    ...(postRefundCarrier?[postRefundCarrier.command_id,postRefundCarrier.event_hash]:[])]);
   requireFact(carrier.rows.length === 1, "WMS_DISPATCH_CARRIER_PROOF_REQUIRED",
     "Commercial shipment or label is not enough: one exact current matched carrier possession event is required");
   requireFact(allocation === null || ((allocation.shipping_provider_label_id === null

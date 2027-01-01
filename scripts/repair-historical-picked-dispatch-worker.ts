@@ -70,6 +70,11 @@ export function createHistoricalDispatchProof(owner: WmsCanonicalClaimDispatchSo
     // whole-source custody-neutral policy with zero exact return authority
     // and no ambiguous order return evidence. Actual refunded/cancelled
     // lines, fully refunded orders and split evidence remain excluded.
+    if("postRefundCancelledSource" in wmsProof) {
+      requireFact(custodyOnly&&!partitionMember&&commercial.financial_status==="partially_refunded"&&!!commercial.refunded_at&&
+        new Date(commercial.refunded_at).getTime()===new Date(wmsProof.postRefundCancelledSource.scope.cancelled_at).getTime(),
+      "HISTORICAL_POST_REFUND_COMMERCIAL_CONFLICT","Original header cancellation must coincide exactly with the proved later refund");
+    }
     const unaffectedLineReturnProof= commercial.financial_status === "partially_refunded"
       ? await readHistoricalUnaffectedLineReturnProof(client,{wmsOrderId:command.orderId,wmsOrderItemId:command.orderItemId,
         omsOrderId:commercial.oms_order_id,omsOrderLineId:commercial.line_id}) : null;
@@ -199,13 +204,14 @@ export function createHistoricalDispatchTool(pool: Pick<Pool, "connect">,
   beforeCommit: CanonicalClaimDispatchBeforeCommit = publishReviewedHistoricalDispatchInsideTransaction) {
   return {
     async run(flags: Flags) {
+      if(flags.postRefundCancelledSource&&(!flags.custodyOnly||!flags.sourceItemId||flags.partitionMember)) fail("INVALID_ARGUMENT","Post-refund repair requires one exact whole custody-only source");
       if(flags.partitionMember&&(!flags.custodyOnly||!flags.sourceItemId)) fail("INVALID_ARGUMENT","Partition-member repair requires one exact custody-only source");
       if (!flags.sourceItemId) {
         if (flags.mode === "execute") fail("INVALID_ARGUMENT", "Bulk execute is forbidden");
         return readDiscovery(pool, flags.limit);
       }
       if(flags.partitionMember&&!flags.custodyOnly) fail("INVALID_ARGUMENT","Partition-member repair requires custody-only policy");
-      const owner = new WmsCanonicalClaimDispatchSourceOwner(true, flags.custodyOnly === true, flags.partitionMember===true);
+      const owner = new WmsCanonicalClaimDispatchSourceOwner(true, flags.custodyOnly === true, flags.partitionMember===true, flags.postRefundCancelledSource===true);
       const resolver = new PostgresCanonicalClaimDispatchSourceCommandResolver(owner);
       const inventory = new PostgresCanonicalClaimInventoryRepository();
       const repository = new PostgresCanonicalClaimDispatchRepository(pool, owner, inventory, beforeCommit, () => new Date());
@@ -213,10 +219,13 @@ export function createHistoricalDispatchTool(pool: Pick<Pool, "connect">,
       const reviewProof = createHistoricalDispatchProof(owner, inventory, flags.custodyOnly === true, flags.partitionMember===true);
       let reviewedSiblingWait: unknown;
       let reviewedPartitionMember: unknown;
+      let reviewedPostRefundCancelledSource: unknown;
       const proof: ReviewedCanonicalDispatchProof = async (client, plan, locked) => {
         const result = await reviewProof(client, plan, locked);
         if (!locked && result && typeof result === "object" && "wmsProof" in result) {
           const wms = result.wmsProof;
+          if(wms&&typeof wms==="object"&&"postRefundCancelledSource" in wms)
+            reviewedPostRefundCancelledSource=wms.postRefundCancelledSource;
           if (wms && typeof wms === "object" && "siblingCorrectionEvidence" in wms)
             reviewedSiblingWait = wms.siblingCorrectionEvidence;
           if (wms && typeof wms === "object" && "partitionMemberPolicy" in wms && "partition" in wms && "rootId" in wms)
@@ -227,7 +236,7 @@ export function createHistoricalDispatchTool(pool: Pick<Pool, "connect">,
       if (flags.mode === "dry-run") {
         const preview = await repository.previewPrepared(async (client) =>
           resolver.preview(client, await readSourceRequest(client, flags)), proof, publicationPolicy);
-        return { ...preview, ...(reviewedSiblingWait ? { reviewedSiblingCorrectionWait: reviewedSiblingWait } : {}), ...(reviewedPartitionMember ? {reviewedPartitionMember} : {}), publicationEffect: flags.custodyOnly ? {
+        return { ...preview, ...(reviewedSiblingWait ? { reviewedSiblingCorrectionWait: reviewedSiblingWait } : {}), ...(reviewedPartitionMember ? {reviewedPartitionMember} : {}), ...(reviewedPostRefundCancelledSource ? {reviewedPostRefundCancelledSource} : {}), publicationEffect: flags.custodyOnly ? {
           mode: "prove_no_exposure_change_on_apply",
           physicalOnHandDelta: "0", reservedQuantityDelta: "0",
           synchronousProviderCall: false, mayEnqueueProviderWork: false,

@@ -11,10 +11,10 @@ function fail(code: string, message: string): never { throw Object.assign(new Er
 
 export interface Flags {
   help: boolean; mode: "dry-run" | "execute"; sourceItemId: number | null;
-  actor: string | null; reason: string | null; reviewHash: string | null; limit: number; custodyOnly?: boolean; partitionMember?: boolean;
+  actor: string | null; reason: string | null; reviewHash: string | null; limit: number; custodyOnly?: boolean; partitionMember?: boolean; postRefundCancelledSource?: boolean;
 }
 export function parseFlags(argv: string[]): Flags {
-  const allowed = new Set(["--help", "--dry-run", "--execute", "--custody-only", "--partition-member"]);
+  const allowed = new Set(["--help", "--dry-run", "--execute", "--custody-only", "--partition-member", "--post-refund-cancelled-source"]);
   const keys = new Set<string>();
   for (const flag of argv) {
     const key = flag.split("=")[0];
@@ -32,7 +32,7 @@ export function parseFlags(argv: string[]): Flags {
   }
   const flags: Flags = { help: keys.has("--help"), mode: keys.has("--execute") ? "execute" : "dry-run",
     sourceItemId: integer("--source-item-id", 2_147_483_647), limit: integer("--limit", 200) ?? 50,
-    actor: text("--actor"), reason: text("--reason"), reviewHash: text("--review-hash"), custodyOnly: keys.has("--custody-only"), partitionMember: keys.has("--partition-member") };
+    actor: text("--actor"), reason: text("--reason"), reviewHash: text("--review-hash"), custodyOnly: keys.has("--custody-only"), partitionMember: keys.has("--partition-member"), postRefundCancelledSource: keys.has("--post-refund-cancelled-source") };
   if (flags.mode === "execute" && (!flags.sourceItemId || !flags.actor || !flags.reason || !flags.reviewHash || !/^[a-f0-9]{64}$/.test(flags.reviewHash))) {
     fail("INVALID_ARGUMENT", "Execute requires one source-item-id, actor, reason and the exact previously reviewed hash");
   }
@@ -40,6 +40,7 @@ export function parseFlags(argv: string[]): Flags {
   if (flags.sourceItemId && (!flags.actor || !flags.reason)) fail("INVALID_ARGUMENT", "Source preview requires the same actor and reason as any later execution");
   if (!flags.sourceItemId && (flags.actor || flags.reason || flags.custodyOnly)) fail("INVALID_ARGUMENT", "Actor and reason require a single exact source");
   if (flags.partitionMember && (!flags.sourceItemId || !flags.custodyOnly)) fail("INVALID_ARGUMENT","Partition-member review requires one exact source and custody-only policy");
+  if(flags.postRefundCancelledSource&&(!flags.sourceItemId||!flags.custodyOnly||flags.partitionMember)) fail("INVALID_ARGUMENT","Post-refund repair requires one exact whole custody-only source");
   return flags;
 }
 
@@ -61,6 +62,7 @@ async function main(argv: string[], usageCommand: string) {
     `       ${usageCommand} --execute --source-item-id=N --actor=IDENTITY --reason=TEXT --review-hash=HASH`,
     "Optional --custody-only on both exact preview and execute binds a proof that the entire publication projection is unchanged. No new provider work.",
     "Optional --partition-member requires --custody-only and proves the entire shipped split line, then settles only the selected exact source.",
+    "Optional --post-refund-cancelled-source requires --custody-only, independent exact shipped package proof and a later partial refund; it never reopens a cancelled header.",
     "Execute uses the exact reviewed source, actor, reason and hash. No bulk execution or provider replay.",
   ].join("\n")); return; }
   const { pool } = await import("../server/db");

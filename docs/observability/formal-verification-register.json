@@ -497,7 +497,7 @@
           "remainingProof": "Verify the connected short-pick, designated replenishment source, count review and replay on real device without forcing inventory changes."
         },
         {
-          "invariant": "A retried or delayed scanner command must retain exact command and assignment identity and never repeat a physical movement or settle from another command\u2019s count.",
+          "invariant": "A retried or delayed scanner command must retain exact command and assignment identity and never repeat a physical movement or settle from another command\u00e2\u20ac\u2122s count.",
           "evidence": [
             {
               "kind": "bounded_model",
@@ -896,6 +896,63 @@
             }
           ],
           "remainingProof": "Verify actual exact history wait job attempts remain stable after ordinary deployed sweeps and eligible status capture continues; a real history reopen or invalidation must allow ordinary resumption without forced provider activity."
+        },
+        {
+          "invariant": "Explicit historical post-shipment partial-refund custody requires the exact cancelled original, independently matched physical package and empty combined header, complete source partition and later attributable refund on other lines. Under a fresh hash settle only the unaffected picked line, preserving the historical cancellation, refund, warehouse headers, physical stock, reservations, COGS, carrier command and channel exposure.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/inventory-availability-dispatch-source-command.integration.test.ts",
+              "caseName": "post-refund cancelled source requires an explicit independent package proof, retains ordinary guards"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/inventory-availability-dispatch-source-command.integration.test.ts",
+              "caseName": "settles post-refund cancelled source with no new provider work"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/inventory-availability-dispatch-source-command.integration.test.ts",
+              "caseName": "post-refund cancelled source revalidates exact proof before apply"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.tla",
+              "configuration": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.cfg",
+              "caseName": "NoUnprovedCustody"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.tla",
+              "configuration": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.cfg",
+              "caseName": "FreshReview"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.tla",
+              "configuration": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.cfg",
+              "caseName": "NoOwnerChange"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.tla",
+              "configuration": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.cfg",
+              "caseName": "NoRefundedCustodyChange"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.tla",
+              "configuration": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.cfg",
+              "caseName": "OneReceipt"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.tla",
+              "configuration": "verification/historical-post-refund-custody/HistoricalPostRefundCustody.cfg",
+              "caseName": "ConservePicked"
+            }
+          ],
+          "remainingProof": "Read-only exact deployed owner previews of unaffected historical lines, separate scoped approval and independent receipts. Preserve actual refunded and current unshipped lines. The empty queued combined header is a separate projection issue."
         }
       ]
     },

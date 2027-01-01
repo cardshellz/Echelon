@@ -454,6 +454,40 @@ describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owne
       INSERT INTO oms.channel_fulfillment_push_items VALUES(1405,1403,701,800,2),(1406,1404,702,800,2);
       INSERT INTO oms.package_allocation_commercial_fulfillment_activations VALUES(1407,205,1403),(1408,206,1404);`);
   }
+  async function seedPostRefundCancelled(targetPool=pool) {
+    await targetPool.query(`ALTER TABLE wms.outbound_shipments ADD COLUMN IF NOT EXISTS engine_shipment_ref text,
+        ADD COLUMN IF NOT EXISTS address_changed_after_label boolean NOT NULL DEFAULT false,
+        ADD COLUMN IF NOT EXISTS returned_at timestamp,ADD COLUMN IF NOT EXISTS lost_at timestamptz,ADD COLUMN IF NOT EXISTS shipped_at timestamp;
+      ALTER TABLE wms.physical_shipments ADD COLUMN IF NOT EXISTS ship_date timestamptz,ADD COLUMN IF NOT EXISTS shipment_request_id bigint,ADD COLUMN IF NOT EXISTS shipping_engine_order_id bigint;
+      ALTER TABLE wms.shipping_provider_labels ADD COLUMN IF NOT EXISTS provider_order_id text;
+      ALTER TABLE wms.shipping_provider_label_links ADD COLUMN IF NOT EXISTS id bigint GENERATED ALWAYS AS IDENTITY,
+        ADD COLUMN IF NOT EXISTS shipment_request_id bigint,ADD COLUMN IF NOT EXISTS shipping_engine_order_id bigint,ADD COLUMN IF NOT EXISTS physical_shipment_id bigint;
+      ALTER TABLE oms.channel_fulfillment_pushes ADD COLUMN IF NOT EXISTS physical_shipment_id bigint;
+      CREATE TABLE IF NOT EXISTS wms.shipment_requests (id bigint PRIMARY KEY,wms_order_id integer,request_status text,legacy_wms_shipment_id integer);
+      CREATE TABLE IF NOT EXISTS wms.shipment_request_items (id bigint PRIMARY KEY,shipment_request_id bigint);
+      CREATE TABLE IF NOT EXISTS wms.shipping_engine_orders (id bigint PRIMARY KEY,shipment_request_id bigint,provider text,provider_order_id text);
+      CREATE TABLE IF NOT EXISTS oms.shipstation_label_recovery_work (provider_label_id bigint PRIMARY KEY,state text);
+      CREATE TABLE IF NOT EXISTS wms.ebay_label_replacement_work (shipping_provider_label_id bigint PRIMARY KEY,state text);
+      UPDATE wms.outbound_shipments SET status='cancelled',cancelled_at=(SELECT refunded_at FROM oms.oms_orders WHERE id=900),
+        shipping_engine='shipstation',shipstation_order_id=998,engine_order_ref='998' WHERE id=90;
+      UPDATE wms.outbound_shipments SET status='cancelled' WHERE id=91;
+      INSERT INTO wms.outbound_shipments(id,order_id,status,shipping_engine,shipstation_order_id,engine_order_ref,engine_shipment_ref,external_fulfillment_id)
+        VALUES(92,70,'queued','shipstation',998,'998','echelon-wms-shp-90','shipstation_combined:12345:order:70');
+      INSERT INTO wms.outbound_shipment_items(id,shipment_id,order_item_id,product_variant_id,qty,from_location_id)
+        VALUES(103,90,72,105,1,50);
+      INSERT INTO wms.physical_shipment_items(id,physical_shipment_id,legacy_wms_shipment_item_id,wms_order_item_id,product_variant_id,quantity_shipped)
+        VALUES(702,700,103,72,105,1);
+      UPDATE wms.physical_shipments SET ship_date=(SELECT refunded_at-interval '1 hour' FROM oms.oms_orders WHERE id=900),shipping_engine_order_id=7000;
+      INSERT INTO wms.shipment_requests VALUES(7001,70,'shipped',90);
+      INSERT INTO wms.shipping_engine_orders VALUES(7000,7001,'shipstation','998');
+      UPDATE wms.shipping_provider_labels SET provider_order_id='998';
+      INSERT INTO wms.shipping_provider_label_links(shipping_provider_label_id,legacy_wms_shipment_id,source,physical_shipment_id,shipping_engine_order_id)
+        VALUES(1000,90,'legacy_provider_order_key',NULL,NULL),(1000,92,'legacy_provider_physical_identity',NULL,NULL),
+          (1000,NULL,'provider_physical_identity',700,NULL),(1000,NULL,'provider_order_identity',NULL,7000);
+      UPDATE wms.carrier_tracking_events SET event_hash=repeat('d',64);
+      UPDATE wms.carrier_dispatch_commands SET status='review_required',source='carrier_tracking_reconciler',
+        last_error_code='CARRIER_DISPATCH_PACKAGE_NOT_RESOLVED',lease_owner=NULL,lease_expires_at=NULL;`);
+  }
   async function fullPublicationFixture(mode: string) {
     const db = await createInventoryCutoverTestDatabase(databaseUrl, disposable, cutoverCompositionBaseSql);
     const real = db.pool;
@@ -605,7 +639,7 @@ await real.query(migration);
           .toEqual([{variant_qty:10,reserved_qty:4,picked_qty:3}]);
         return;
       }
-      if (mode==="custody-only-partial-refund") {
+      if (mode==="custody-only-partial-refund"||mode==="custody-only-post-refund-cancelled") {
         await real.query(historicalReturnEvidenceSql);
         await real.query(historicalRefundAttributionSql);
         // Full production publication stack, a whole source and a separate
@@ -621,15 +655,19 @@ await real.query(migration);
           INSERT INTO returns.return_cases VALUES(1,900);
           INSERT INTO returns.return_case_items VALUES(1,1,801,72);`);
         await real.query(historicalRefundAttributionSeedSql);
+        const postRefundCancelledSource=mode==="custody-only-post-refund-cancelled";
+        if(postRefundCancelledSource)await seedPostRefundCancelled(real);
+        const base={...flags,custodyOnly:true,postRefundCancelledSource};
         const fullTool=createHistoricalDispatchTool(real);
-        const review=await fullTool.run({...flags,custodyOnly:true});
+        const review=await fullTool.run(base);
         if(!("reviewHash" in review))throw new Error("Expected custody-only partial-refund preview");
         expect(review.plan).toMatchObject({quantity:"5",physicalOnHandDelta:"0",reservedQuantityDelta:"0",createsPick:false,createsCogs:false});
         const durable=async()=>Promise.all(["inventory.inventory_publication_outbox","inventory.publication_selection_work","oms.order_item_costs","wms.carrier_dispatch_commands",
-          "oms.oms_orders","oms.oms_order_lines","returns.customer_return_claimed_quantities","wms.return_items","returns.return_case_items"].map(async(table)=>
+          "oms.oms_orders","oms.oms_order_lines","returns.customer_return_claimed_quantities","wms.return_items","returns.return_case_items",
+          "wms.outbound_shipments","wms.outbound_shipment_items","wms.physical_shipments","wms.physical_shipment_items","wms.shipping_provider_label_links"].map(async(table)=>
           (await real.query(`SELECT to_jsonb(row) value FROM ${table} row ORDER BY to_jsonb(row)::text`)).rows));
         const before=await durable();
-        const apply=()=>fullTool.run({...flags,custodyOnly:true,mode:"execute",reviewHash:review.reviewHash});
+        const apply=()=>fullTool.run({...base,mode:"execute",reviewHash:review.reviewHash});
         const applied=await apply();
         expect(applied).toMatchObject({plan:{quantity:"5",physicalOnHandDelta:"0",reservedQuantityDelta:"0"}});
         expect(await durable()).toEqual(before);
@@ -725,6 +763,7 @@ await real.query(migration);
     } finally { await db.close(); }
   }
   it.each(["strict","custody-only-stale-desired","custody-only-blocked-mapping","custody-only-partial-refund"])("settles exact historical custody with no new provider work (%s)", fullPublicationFixture,60_000);
+  it("settles post-refund cancelled source with no new provider work",()=>fullPublicationFixture("custody-only-post-refund-cancelled"),60_000);
   it("settles sibling historical custody through the real publication fence without changing correction or carrier command",()=>fullPublicationFixture("custody-only-sibling-correction"),60_000);
   it("settles an exact fully shipped partition member at a time with conservation and real publication fence",()=>fullPublicationFixture("custody-only-partition-member"),60_000);
   it("settles a proven duplicate-order-key reviewed root partition without clearing review or changing other owners",()=>fullPublicationFixture("custody-only-partition-member-reviewed-root"),60_000);
@@ -965,6 +1004,66 @@ await real.query(migration);
     if(!("status" in result)||result.status!=="ready"||!("reviewHash" in result)) throw new Error("Expected reviewed unaffected-line preview");
     return result;
   }
+  async function postRefundCancelledFixture(){
+    await partiallyRefundedOrder();
+    await seedPostRefundCancelled();
+  }
+  const postRefundFlags={...flags,custodyOnly:true,postRefundCancelledSource:true};
+  it("post-refund cancelled source requires an explicit independent package proof, retains ordinary guards",async()=>{
+    await postRefundCancelledFixture();
+    const before=await projectionSnapshot();
+    await expect(tool().run({...flags,custodyOnly:true})).rejects.toMatchObject({code:"WMS_DISPATCH_NOT_AUTHORIZED"});
+    const review=await tool().run(postRefundFlags);
+    expect(review).toMatchObject({status:"ready",plan:{quantity:"5",physicalOnHandDelta:"0",reservedQuantityDelta:"0",createsPick:false,createsCogs:false},
+      reviewedPostRefundCancelledSource:{policy:"historical_post_refund_cancelled_source_v1",scope:{original_header_id:90,shadow_header_id:92}}});
+    expect(await projectionSnapshot()).toEqual(before);
+  });
+  it.each([
+    ["cancelled before shipment","UPDATE wms.outbound_shipments SET cancelled_at=(SELECT ship_date-interval '1 minute' FROM wms.physical_shipments WHERE id=700) WHERE id=90","HISTORICAL_POST_REFUND_SOURCE_UNPROVEN"],
+    ["not cancelled at exact refund","UPDATE wms.outbound_shipments SET cancelled_at=cancelled_at+interval '1 second' WHERE id=90","HISTORICAL_POST_REFUND_COMMERCIAL_CONFLICT"],
+    ["active hold","UPDATE wms.outbound_shipments SET held=true WHERE id=90","WMS_DISPATCH_HELD"],
+    ["wrong empty combined external identity","UPDATE wms.outbound_shipments SET external_fulfillment_id='wrong' WHERE id=92","HISTORICAL_POST_REFUND_SOURCE_UNPROVEN"],
+    ["wrong combined engine order","UPDATE wms.outbound_shipments SET engine_shipment_ref='echelon-wms-shp-91' WHERE id=92","HISTORICAL_POST_REFUND_SOURCE_UNPROVEN"],
+    ["nonempty shadow","UPDATE wms.outbound_shipment_items SET shipment_id=92 WHERE id=102","HISTORICAL_POST_REFUND_SOURCE_UNPROVEN"],
+    ["unknown link","INSERT INTO wms.shipping_provider_label_links(shipping_provider_label_id,source,legacy_wms_shipment_id) VALUES(1000,'wrong',91)","HISTORICAL_POST_REFUND_SOURCE_UNPROVEN"],
+    ["different engine order","UPDATE wms.shipping_engine_orders SET provider_order_id='999'","HISTORICAL_POST_REFUND_SOURCE_UNPROVEN"],
+    ["package sibling quantity mismatch","UPDATE wms.physical_shipment_items SET quantity_shipped=2 WHERE id=702","HISTORICAL_POST_REFUND_SOURCE_UNPROVEN"],
+    ["competing current source","UPDATE wms.outbound_shipments SET status='queued' WHERE id=91","HISTORICAL_POST_REFUND_SOURCE_UNPROVEN"],
+    ["carrier event not confirmed","UPDATE wms.carrier_tracking_events SET dispatch_evidence='unknown'","HISTORICAL_POST_REFUND_SOURCE_UNPROVEN"],
+    ["carrier live lease","UPDATE wms.carrier_dispatch_commands SET lease_owner='worker',lease_expires_at=NOW()+interval '1 hour'","HISTORICAL_POST_REFUND_SOURCE_UNPROVEN"],
+    ["different command reason","UPDATE wms.carrier_dispatch_commands SET last_error_code='CARRIER_DISPATCH_APPLICATION_FAILED'","HISTORICAL_POST_REFUND_SOURCE_UNPROVEN"],
+    ["target refund","UPDATE oms.oms_order_lines SET refunded_quantity=1 WHERE id=800","HISTORICAL_DISPATCH_COMMERCIAL_CONFLICT"],
+    ["target return","INSERT INTO returns.customer_return_claimed_quantities VALUES(71,1)","HISTORICAL_DISPATCH_RETURN_EVIDENCE_CONFLICT"],
+    ["unattributed refund","UPDATE oms.webhook_inbox SET status='failed'","HISTORICAL_DISPATCH_REFUND_ATTRIBUTION_UNPROVEN"]
+  ])("post-refund cancelled source refuses %s",async(_name,mutation,code)=>{
+    await postRefundCancelledFixture();await pool.query(mutation);
+    const before=await projectionSnapshot();
+    await expect(tool().run(postRefundFlags)).rejects.toMatchObject({code});
+    expect(await projectionSnapshot()).toEqual(before);
+  });
+  it("post-refund cancelled source accepts only an exact complete canonical request link",async()=>{
+    await postRefundCancelledFixture();
+    await pool.query(`INSERT INTO wms.shipment_request_items VALUES(300,7001),(301,7001);
+      UPDATE wms.physical_shipment_items SET shipment_request_item_id=301 WHERE id=702;
+      INSERT INTO wms.shipping_provider_label_links(shipping_provider_label_id,source,shipment_request_id)
+        VALUES(1000,'canonical_request_identity',7001);`);
+    const before=await projectionSnapshot();
+    expect(await tool().run(postRefundFlags)).toMatchObject({status:"ready"});
+    expect(await projectionSnapshot()).toEqual(before);
+    await pool.query("UPDATE wms.physical_shipment_items SET shipment_request_item_id=300 WHERE id=702");
+    const duplicate=await projectionSnapshot();
+    await expect(tool().run(postRefundFlags)).rejects.toMatchObject({code:"HISTORICAL_POST_REFUND_SOURCE_UNPROVEN"});
+    expect(await projectionSnapshot()).toEqual(duplicate);
+  });
+  it("post-refund cancelled source revalidates exact proof before apply",async()=>{
+    await postRefundCancelledFixture();
+    const ready=await tool().run(postRefundFlags);
+    if(!("reviewHash" in ready))throw new Error("Expected historical post-refund preview");
+    await pool.query("UPDATE wms.outbound_shipments SET external_fulfillment_id='changed' WHERE id=92");
+    const before=await projectionSnapshot();
+    await expect(tool().run({...postRefundFlags,mode:"execute",reviewHash:ready.reviewHash})).rejects.toMatchObject({code:"HISTORICAL_POST_REFUND_SOURCE_UNPROVEN"});
+    expect(await projectionSnapshot()).toEqual(before);
+  });
   it("admits an unrefunded complete whole line on a partially refunded terminal order only to explicit custody-neutral preview",async()=>{
     await partiallyRefundedOrder();
     const before=await snapshot();
@@ -1486,6 +1585,11 @@ describe("historical repair CLI admission", () => {
     expect(()=>parseFlags(["--partition-member","--custody-only"])).toThrow();
     expect(parseFlags(["--partition-member","--custody-only","--dry-run","--source-item-id=101","--actor=a","--reason=b"]))
       .toMatchObject({partitionMember:true,custodyOnly:true,sourceItemId:101,mode:"dry-run"});
+  });
+  it("post-refund cancelled source flag requires whole custody-only scope",()=>{
+    expect(()=>parseFlags(["--post-refund-cancelled-source","--source-item-id=101","--actor=a","--reason=b"])).toThrow();
+    expect(()=>parseFlags(["--post-refund-cancelled-source","--partition-member","--custody-only","--source-item-id=101","--actor=a","--reason=b"])).toThrow();
+    expect(parseFlags(["--post-refund-cancelled-source","--custody-only","--source-item-id=101","--actor=a","--reason=b"])).toMatchObject({postRefundCancelledSource:true,custodyOnly:true});
   });
   it("admits custody-only policy only with an exact source review",()=>{
     expect(()=>parseFlags(["--custody-only"])).toThrow();
