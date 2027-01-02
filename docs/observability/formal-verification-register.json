@@ -1382,6 +1382,22 @@
             }
           ],
           "remainingProof": "Verify natural deployed snapshot refresh while work-item projection is still active. Compare generated timestamp, scope and missed-pick buckets with independent current correction evidence."
+        },
+        {
+          "invariant": "WMS reconciliation projection resolves shipment identity in the same precedence order and newest-ID tie break as the legacy query, with separate bounded index lookups per identity and exact provider ID text semantics.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/operations/__tests__/integration/control-tower-reconciliation-source.integration.test.ts",
+              "caseName": "matches the original identity oracle exactly for precedence, duplicate ties, textual IDs, missing identities and paging"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/operations/__tests__/integration/control-tower-reconciliation-source.integration.test.ts",
+              "caseName": "preserves a bounded index plan on a production-scale shipment relation and returns the same 250-row page"
+            }
+          ],
+          "remainingProof": "Verify deployed natural source projection latency, completeness and source watermark, including the existing source scan budget. A successful page or estimated plan alone does not establish whole-source acceptance."
         }
       ]
     },

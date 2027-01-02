@@ -426,36 +426,35 @@ export const wmsReconciliationSource: ControlTowerSourceAdapter<Record<string, u
         shipment.shipping_engine,
         shipment.engine_order_ref
       FROM wms.reconciliation_exceptions AS exception
+      -- Resolve each identity through its own index, keeping legacy precedence and newest-ID tie break.
       LEFT JOIN LATERAL (
-        SELECT candidate.*
-        FROM wms.outbound_shipments AS candidate
-        WHERE candidate.id = exception.wms_shipment_id
-           OR candidate.id = NULLIF(
-             substring(exception.external_order_key FROM '^echelon-wms-shp-([0-9]+)$'),
-             ''
-           )::integer
-           OR candidate.external_fulfillment_id =
-             'shipstation_shipment:' || exception.external_shipment_ref
-           OR candidate.shipstation_order_id::text = exception.external_order_ref
-           OR (
-             candidate.shipping_engine = exception.external_system
-             AND candidate.engine_order_ref = exception.external_order_ref
-           )
-        ORDER BY
-          CASE
-            WHEN candidate.id = exception.wms_shipment_id THEN 1
-            WHEN candidate.id = NULLIF(
-              substring(exception.external_order_key FROM '^echelon-wms-shp-([0-9]+)$'),
-              ''
-            )::integer THEN 2
-            WHEN candidate.external_fulfillment_id =
-              'shipstation_shipment:' || exception.external_shipment_ref THEN 3
-            WHEN candidate.shipstation_order_id::text = exception.external_order_ref THEN 4
-            ELSE 5
-          END,
-          candidate.id DESC
-        LIMIT 1
-      ) AS shipment ON TRUE
+        SELECT chosen.id
+        FROM (
+          (SELECT candidate.id, 1 AS priority FROM wms.outbound_shipments candidate
+           WHERE candidate.id = exception.wms_shipment_id ORDER BY candidate.id DESC LIMIT 1)
+          UNION ALL
+          (SELECT candidate.id, 2 AS priority FROM wms.outbound_shipments candidate
+           WHERE candidate.id = NULLIF(substring(exception.external_order_key FROM '^echelon-wms-shp-([0-9]+)$'), '')::integer
+           ORDER BY candidate.id DESC LIMIT 1)
+          UNION ALL
+          (SELECT candidate.id, 3 AS priority FROM wms.outbound_shipments candidate
+           WHERE candidate.external_fulfillment_id = 'shipstation_shipment:' || exception.external_shipment_ref
+           ORDER BY candidate.id DESC LIMIT 1)
+          UNION ALL
+          (SELECT candidate.id, 4 AS priority FROM wms.outbound_shipments candidate
+           WHERE candidate.shipstation_order_id = CASE WHEN exception.external_order_ref ~ '^(0|-?[1-9][0-9]{0,9})$'
+                THEN CASE WHEN exception.external_order_ref::numeric BETWEEN -2147483648 AND 2147483647
+                     THEN exception.external_order_ref::integer ELSE NULL END ELSE NULL END
+             AND candidate.shipstation_order_id::text = exception.external_order_ref
+           ORDER BY candidate.id DESC LIMIT 1)
+          UNION ALL
+          (SELECT candidate.id, 5 AS priority FROM wms.outbound_shipments candidate
+           WHERE candidate.shipping_engine = exception.external_system AND candidate.engine_order_ref = exception.external_order_ref
+           ORDER BY candidate.id DESC LIMIT 1)
+        ) chosen
+        ORDER BY chosen.priority, chosen.id DESC LIMIT 1
+      ) AS matched_shipment ON TRUE
+      LEFT JOIN wms.outbound_shipments AS shipment ON shipment.id = matched_shipment.id
       LEFT JOIN wms.orders AS wms_order
         ON wms_order.id = COALESCE(exception.wms_order_id, shipment.order_id)
       LEFT JOIN oms.oms_orders AS oms_order
