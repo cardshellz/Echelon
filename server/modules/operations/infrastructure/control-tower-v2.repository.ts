@@ -20,9 +20,13 @@ const DEFAULT_SOURCE_STATEMENT_TIMEOUT_MS = 30_000;
 const MIN_SOURCE_STATEMENT_TIMEOUT_MS = 5_000;
 const MAX_SOURCE_STATEMENT_TIMEOUT_MS = 120_000;
 const MAX_ERROR_SAMPLES = 10;
+// Keep each persistence statement bounded without increasing the source scan budget.
+const PERSISTENCE_BATCH_SIZE = 1000;
 
 type ProjectionScanSummary = Omit<ProjectionPreview, "items"> & {
   scanTruncated?: boolean;
+  resumedSegment?: boolean;
+  continuationCursor?: string | null;
 };
 
 export function resolveControlTowerSourcePageSize(
@@ -127,6 +131,7 @@ async function finishSourceRun(params: {
   sourceWatermark: string | null;
   errorCode?: string | null;
   errorMessage?: string | null;
+  cursor?: { kind: "numeric_source_sweep_v1"; nextCursor: string | null; generation: number } | null;
 }): Promise<void> {
   await params.client.query(`
     UPDATE operations.control_tower_source_runs
@@ -141,7 +146,8 @@ async function finishSourceRun(params: {
         rows_failed = $10,
         source_watermark = $11,
         error_code = $12,
-        error_message = $13
+        error_message = $13,
+        cursor = $14::JSONB
     WHERE id = $1
   `, [
     params.runId,
@@ -157,6 +163,7 @@ async function finishSourceRun(params: {
     params.sourceWatermark,
     params.errorCode ?? null,
     params.errorMessage ?? null,
+    params.cursor == null ? null : JSON.stringify(params.cursor),
   ]);
 }
 
@@ -181,6 +188,38 @@ async function appendProjectionStage(
   `, [JSON.stringify(items)]);
 }
 
+/** Stable, bounded windows over immutable transaction-local stage keys.
+ * Each write remains in the original single atomic source transaction.
+ * The row-count fence makes a broken cursor or missing page fail closed. */
+async function forEachPersistenceWindow(
+  client: QueryClient,
+  table: "control_tower_projection_stage" | "control_tower_projection_resolved",
+  expectedRows: number,
+  handle: (after: string | null, through: string) => Promise<void>,
+): Promise<void> {
+  let after: string | null = null;
+  let persisted = 0;
+  while (persisted < expectedRows) {
+    const page: { rows: { last_key: string | null; row_count: string }[] } = await client.query<{ last_key: string | null; row_count: string }>(`
+      SELECT MAX(source_key) AS last_key, COUNT(*)::TEXT AS row_count
+      FROM (
+        SELECT source_key FROM ${table}
+        WHERE ($1::VARCHAR IS NULL OR source_key > $1)
+        ORDER BY source_key LIMIT $2
+      ) AS page
+    `, [after, PERSISTENCE_BATCH_SIZE]);
+    const count = Number(page.rows[0]?.row_count ?? 0);
+    const through: string | null | undefined = page.rows[0]?.last_key;
+    if (!Number.isSafeInteger(count) || count <= 0 || count > PERSISTENCE_BATCH_SIZE
+      || !through || through === after || persisted + count > expectedRows) {
+      throw new Error("Control Tower persistence window did not match immutable stage coverage");
+    }
+    await handle(after, through);
+    persisted += count;
+    after = through;
+  }
+}
+
 async function persistProjectionStage(params: {
   client: QueryClient;
   preview: ProjectionScanSummary;
@@ -188,6 +227,7 @@ async function persistProjectionStage(params: {
   now: Date;
 }): Promise<{ created: number; updated: number; resolved: number }> {
   const { client, preview, runId, now } = params;
+  await client.query("ANALYZE control_tower_projection_stage");
   await client.query(`
     CREATE TEMP TABLE control_tower_projection_existing ON COMMIT DROP AS
     SELECT work_item.*
@@ -198,11 +238,16 @@ async function persistProjectionStage(params: {
       AND work_item.source_type = $2
   `, [preview.sourceNamespace, preview.sourceType]);
 
+  await client.query("CREATE UNIQUE INDEX ON control_tower_projection_existing (source_key)");
+  await client.query("ANALYZE control_tower_projection_existing");
+
   const countsResult = await client.query<{
     created: string;
     updated: string;
+    staged: string;
   }>(`
     SELECT
+      COUNT(*)::TEXT AS staged,
       COUNT(*) FILTER (WHERE existing.id IS NULL)::TEXT AS created,
       COUNT(*) FILTER (
         WHERE existing.id IS NOT NULL
@@ -223,8 +268,12 @@ async function persistProjectionStage(params: {
   `);
   const created = Number(countsResult.rows[0]?.created ?? 0);
   const updated = Number(countsResult.rows[0]?.updated ?? 0);
+  if (Number(countsResult.rows[0]?.staged) !== preview.rowsValid) {
+    throw new Error("Control Tower persistence stage count does not match valid source rows");
+  }
 
-  await client.query(`
+  await forEachPersistenceWindow(client, "control_tower_projection_stage", preview.rowsValid, async (after, through) => {
+    await client.query(`
     INSERT INTO operations.control_tower_observations (
       work_item_id,
       source_run_id,
@@ -268,7 +317,9 @@ async function persistProjectionStage(params: {
     FROM control_tower_projection_existing AS existing
     JOIN control_tower_projection_stage AS stage
       ON stage.source_key = existing.source_key
-    WHERE (
+    WHERE ($3::VARCHAR IS NULL OR stage.source_key > $3)
+      AND stage.source_key <= $4
+      AND (
       existing.source_fingerprint <> stage.data->>'sourceFingerprint'
       OR existing.source_status IN ('resolved', 'ignored')
       OR existing.projection_version <> (stage.data->>'projectionVersion')::INTEGER
@@ -278,9 +329,9 @@ async function persistProjectionStage(params: {
         OR existing.source_status IN ('resolved', 'ignored')
         OR existing.projection_version <> (stage.data->>'projectionVersion')::INTEGER
       )
-  `, [runId, now.toISOString()]);
+    `, [runId, now.toISOString(), after, through]);
 
-  await client.query(`
+    await client.query(`
     INSERT INTO operations.control_tower_work_items (
       source_namespace,
       source_type,
@@ -363,6 +414,7 @@ async function persistProjectionStage(params: {
       $2,
       $2
     FROM control_tower_projection_stage AS stage
+    WHERE ($3::VARCHAR IS NULL OR stage.source_key > $3) AND stage.source_key <= $4
     ON CONFLICT (source_namespace, source_type, source_key) DO UPDATE
     SET source_fingerprint = EXCLUDED.source_fingerprint,
         projection_version = EXCLUDED.projection_version,
@@ -423,9 +475,9 @@ async function persistProjectionStage(params: {
     WHERE EXCLUDED.source_updated_at >= control_tower_work_items.source_updated_at
        OR control_tower_work_items.source_status IN ('resolved', 'ignored')
        OR EXCLUDED.projection_version <> control_tower_work_items.projection_version
-  `, [runId, now.toISOString()]);
+    `, [runId, now.toISOString(), after, through]);
 
-  await client.query(`
+    await client.query(`
     INSERT INTO operations.control_tower_observations (
       work_item_id,
       source_run_id,
@@ -457,7 +509,10 @@ async function persistProjectionStage(params: {
     LEFT JOIN control_tower_projection_existing AS existing
       ON existing.source_key = stage.source_key
     WHERE existing.id IS NULL
-  `, [runId, now.toISOString(), preview.sourceNamespace, preview.sourceType]);
+      AND ($5::VARCHAR IS NULL OR stage.source_key > $5) AND stage.source_key <= $6
+    `, [runId, now.toISOString(), preview.sourceNamespace, preview.sourceType, after, through]);
+
+  });
 
   let resolved = 0;
   if (preview.completeScan) {
@@ -479,8 +534,11 @@ async function persistProjectionStage(params: {
       FROM control_tower_projection_resolved
     `);
     resolved = Number(resolvedResult.rows[0]?.count ?? 0);
+    await client.query("CREATE UNIQUE INDEX ON control_tower_projection_resolved (source_key)");
+    await client.query("ANALYZE control_tower_projection_resolved");
 
-    await client.query(`
+    await forEachPersistenceWindow(client, "control_tower_projection_resolved", resolved, async (after, through) => {
+      await client.query(`
       INSERT INTO operations.control_tower_observations (
         work_item_id,
         source_run_id,
@@ -507,9 +565,10 @@ async function persistProjectionStage(params: {
         $2,
         $2
       FROM control_tower_projection_resolved AS resolved_item
-    `, [runId, now.toISOString()]);
+      WHERE ($3::VARCHAR IS NULL OR resolved_item.source_key > $3) AND resolved_item.source_key <= $4
+      `, [runId, now.toISOString(), after, through]);
 
-    await client.query(`
+      await client.query(`
       UPDATE operations.control_tower_work_items AS work_item
       SET source_status = 'resolved',
           triage_status = 'resolved',
@@ -521,10 +580,39 @@ async function persistProjectionStage(params: {
           updated_at = $2
       FROM control_tower_projection_resolved AS resolved_item
       WHERE resolved_item.id = work_item.id
-    `, [runId, now.toISOString()]);
+        AND ($3::VARCHAR IS NULL OR resolved_item.source_key > $3) AND resolved_item.source_key <= $4
+      `, [runId, now.toISOString(), after, through]);
+    });
   }
 
   return { created, updated, resolved };
+}
+
+function isNumericSourceCursor(value: unknown): value is string {
+  return typeof value === "string" && /^[1-9][0-9]{0,18}$/.test(value)
+    && BigInt(value) <= BigInt("9223372036854775807");
+}
+
+// The source advisory lock serializes the generation. DB/app wall clock ordering
+// is not authority for cursor progression; a failed transaction publishes none.
+async function readSourceContinuation<Row>(client: QueryClient, adapter: ControlTowerSourceAdapter<Row>): Promise<{ nextCursor: string | null; generation: number }> {
+  if (!adapter.resumeTruncatedScan) return {nextCursor:null,generation:0};
+  const result = await client.query<{ cursor: unknown }>(`
+    SELECT cursor FROM operations.control_tower_source_runs
+    WHERE source_name = $1 AND projector_version = $2 AND status IN ('succeeded','partial')
+    ORDER BY CASE WHEN cursor->>'generation' ~ '^[1-9][0-9]{0,15}$' THEN (cursor->>'generation')::BIGINT ELSE 0 END DESC,
+      completed_at DESC, started_at DESC, id DESC LIMIT 1
+  `, [adapter.name, adapter.projectionVersion]);
+  const value = result.rows[0]?.cursor;
+  if (value == null) return {nextCursor:null,generation:0};
+  if (typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid Control Tower source continuation");
+  const saved = value as { kind?: string; nextCursor?: unknown; generation?: unknown };
+  if (saved.kind !== "numeric_source_sweep_v1" || !Number.isSafeInteger(saved.generation)
+    || Number(saved.generation) < 1 || Number(saved.generation) >= Number.MAX_SAFE_INTEGER || (saved.nextCursor !== null &&
+    !isNumericSourceCursor(saved.nextCursor))) {
+    throw new Error("Invalid Control Tower numeric source continuation");
+  }
+  return {nextCursor:saved.nextCursor as string|null,generation:Number(saved.generation)};
 }
 
 async function scanControlTowerSource<Row>(params: {
@@ -533,6 +621,7 @@ async function scanControlTowerSource<Row>(params: {
   now: Date;
   pageSize: number;
   maxPages?: number;
+  initialCursor?: string | null;
   onItems?: (items: ProjectedControlTowerWorkItem[]) => Promise<void>;
 }): Promise<ProjectionScanSummary> {
   if (!Number.isSafeInteger(params.pageSize) || params.pageSize <= 0 || params.pageSize > MAX_SOURCE_PAGE_SIZE) {
@@ -545,7 +634,9 @@ async function scanControlTowerSource<Row>(params: {
     );
   }
 
-  let cursor: string | null = null;
+  let cursor: string | null = params.initialCursor ?? null;
+  const resumedSegment = cursor !== null;
+  let continuationCursor: string | null = null;
   let pagesScanned = 0;
   let scanTruncated = false;
   let rowsScanned = 0;
@@ -588,11 +679,13 @@ async function scanControlTowerSource<Row>(params: {
     const nextCursor = String(page.nextCursor).trim();
     if (!nextCursor) throw new Error(`${params.adapter.name} returned an empty next cursor`);
     if (page.rows.length === 0) throw new Error(`${params.adapter.name} returned a cursor for an empty page`);
-    if (nextCursor === cursor || seenCursors.has(nextCursor)) {
+    if (nextCursor === cursor || seenCursors.has(nextCursor) || (params.adapter.resumeTruncatedScan &&
+      (!isNumericSourceCursor(nextCursor) || (cursor !== null && BigInt(nextCursor) <= BigInt(cursor))))) {
       throw new Error(`${params.adapter.name} returned a non-advancing source cursor`);
     }
     if (pagesScanned >= maxPages) {
       scanTruncated = true;
+      continuationCursor = nextCursor;
       if (errors.length < MAX_ERROR_SAMPLES) {
         errors.push({
           sourceKey: null,
@@ -605,6 +698,9 @@ async function scanControlTowerSource<Row>(params: {
     cursor = nextCursor;
   }
 
+  if (resumedSegment && !scanTruncated && errors.length < MAX_ERROR_SAMPLES) {
+    errors.push({sourceKey:null,message:"Reached end of resumed source segment; next run wraps to start. Unseen items preserved"});
+  }
   return {
     sourceName: params.adapter.name,
     sourceNamespace: params.adapter.sourceNamespace,
@@ -613,8 +709,10 @@ async function scanControlTowerSource<Row>(params: {
     rowsScanned,
     rowsValid,
     rowsFailed,
-    completeScan: rowsFailed === 0 && !scanTruncated,
+    completeScan: rowsFailed === 0 && !scanTruncated && !resumedSegment,
     scanTruncated,
+    resumedSegment,
+    continuationCursor,
     sourceWatermark,
     errors,
   };
@@ -734,6 +832,7 @@ export async function runControlTowerSourceProjection<Row>(params: {
     }
 
     const now = clock();
+    const continuation = await readSourceContinuation(params.client, params.adapter);
     await createProjectionStage(params.client);
     const preview = await scanControlTowerSource({
       client: params.client,
@@ -741,6 +840,7 @@ export async function runControlTowerSourceProjection<Row>(params: {
       now,
       pageSize: params.pageSize ?? resolveControlTowerSourcePageSize(),
       maxPages: params.maxPages,
+      initialCursor: continuation.nextCursor,
       onItems: (items) => appendProjectionStage(params.client, items),
     });
     const persisted = await persistProjectionStage({
@@ -754,7 +854,7 @@ export async function runControlTowerSourceProjection<Row>(params: {
     const status = preview.completeScan ? "succeeded" : "partial";
     const partialErrorCode = preview.completeScan
       ? null
-      : preview.scanTruncated && preview.rowsFailed === 0
+      : (preview.scanTruncated || preview.resumedSegment) && preview.rowsFailed === 0
         ? "SOURCE_SCAN_BUDGET_EXCEEDED"
         : "INVALID_SOURCE_ROWS";
     await finishSourceRun({
@@ -772,6 +872,7 @@ export async function runControlTowerSourceProjection<Row>(params: {
       sourceWatermark: preview.sourceWatermark,
       errorCode: partialErrorCode,
       errorMessage: preview.completeScan ? null : JSON.stringify(preview.errors.slice(0, 10)),
+      cursor: params.adapter.resumeTruncatedScan ? { kind: "numeric_source_sweep_v1", nextCursor: preview.continuationCursor ?? null, generation: continuation.generation+1 } : null,
     });
     await params.client.query("COMMIT");
     transactionOpen = false;

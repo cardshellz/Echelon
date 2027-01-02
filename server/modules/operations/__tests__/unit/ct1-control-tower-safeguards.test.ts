@@ -222,12 +222,24 @@ function projectedItem(sourceKey: string): ProjectedControlTowerWorkItem {
 }
 
 function fakeProjectionClient() {
+  const stagedKeys: string[] = [];
   const statements: Array<{ sql: string; values: unknown[] }> = [];
   const query = vi.fn(async (sql: string, values: unknown[] = []) => {
     statements.push({ sql: sql.replace(/\s+/g, " ").trim(), values });
     if (sql.includes("pg_try_advisory_xact_lock")) return { rows: [{ acquired: true }] };
+    if (sql.includes("INSERT INTO control_tower_projection_stage")) {
+      stagedKeys.push(...JSON.parse(String(values[0])).map((row: ProjectedControlTowerWorkItem) => row.sourceKey));
+      return {rows:[]};
+    }
+    if (sql.includes("MAX(source_key) AS last_key")) {
+      const keys = sql.includes("FROM control_tower_projection_resolved")
+        ? Array.from({length:2}, (_,i)=>String(i+1))
+        : stagedKeys;
+      const page = keys.slice().sort().filter(key=>values[0]==null || key>String(values[0])).slice(0,Number(values[1]));
+      return {rows:[{last_key:page.at(-1)??null,row_count:String(page.length)}]};
+    }
     if (sql.includes("FILTER (WHERE existing.id IS NULL)")) {
-      return { rows: [{ created: "1", updated: "0" }] };
+      return { rows: [{ created: "1", updated: "0", staged: String(stagedKeys.length) }] };
     }
     if (sql.includes("FROM control_tower_projection_resolved") && sql.includes("COUNT(*)")) {
       return { rows: [{ count: "2" }] };

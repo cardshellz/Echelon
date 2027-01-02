@@ -1425,6 +1425,33 @@
             }
           ],
           "remainingProof": "Verify deployed natural source projection latency, completeness and source watermark, including the existing source scan budget. A successful page or estimated plan alone does not establish whole-source acceptance."
+        },
+        {
+          "invariant": "Control Tower source projection persists bounded key windows atomically, never advances the durable numeric sweep on failure, and only resolves unseen items from a complete single source snapshot. Segmented scans rotate coverage without raising source or statement budgets.",
+          "evidence": [
+            {
+              "kind": "bounded_model",
+              "file": "verification/control-tower-segmented-projection/ControlTowerSegmentedProjection.tla",
+              "configuration": "verification/control-tower-segmented-projection/ControlTowerSegmentedProjection.cfg",
+              "caseName": "NoUnseenResolution"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/operations/__tests__/integration/control-tower-bounded-persistence.integration.test.ts",
+              "caseName": "bounds persistence atomically, durably advances partial source segments, and never resolves unseen items until a full snapshot"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/operations/__tests__/integration/control-tower-bounded-persistence.integration.test.ts",
+              "caseName": "does not commit half a source window or advance a cursor when a later bounded write fails"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/operations/__tests__/integration/control-tower-bounded-persistence.integration.test.ts",
+              "caseName": "persists the real 50,000-row source budget in bounded SQL windows then advances to remaining rows"
+            }
+          ],
+          "remainingProof": "Observe natural deployed source runs, committed segmented cursor progression and wrap, actual persistence and lock duration, no unseen auto-resolution and explicit partial state until a complete single snapshot is possible."
         }
       ]
     },

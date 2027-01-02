@@ -318,6 +318,7 @@ export const POSTGRES_TEST_FILES: readonly string[] = Object.freeze([
   "server/modules/dropship/__tests__/integration/dropship-admin-reset-review.integration.test.ts",
   // Reviewed addition: exact reconciliation identity precedence and bounded PostgreSQL index plan.
   "server/modules/operations/__tests__/integration/control-tower-reconciliation-source.integration.test.ts",
+  "server/modules/operations/__tests__/integration/control-tower-bounded-persistence.integration.test.ts",
   "server/modules/operations/__tests__/integration/picking-diagnostic.integration.test.ts",
   "server/modules/wms/__tests__/integration/current-short-pick-receipt-migration.integration.test.ts",
   "server/modules/oms/__tests__/integration/shipment-push-edit-ownership.integration.test.ts",
