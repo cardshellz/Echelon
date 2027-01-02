@@ -661,6 +661,28 @@
             }
           ],
           "remainingProof": "Verify natural deployed missed-pick declaration and handoff to picker or inventory supervisor; show exact count and source evidence without a new provider action or stock mutation."
+        },
+        {
+          "invariant": "An explicitly reviewed historical physical source can settle picked custody only with a complete closed provider order scope, exact nonvoid shipment and whole package membership, current matched carrier proof, a fully picked and fulfilled paid non-refunded target line, and unchanged publication and original carrier history.",
+          "evidence": [
+            {
+              "kind": "bounded_model",
+              "file": "verification/historical-confirmed-provider-custody/HistoricalConfirmedProviderCustody.tla",
+              "caseName": "NoUnprovedCustody",
+              "configuration": "verification/historical-confirmed-provider-custody/HistoricalConfirmedProviderCustody.cfg"
+            },
+            {
+              "kind": "unit",
+              "file": "server/modules/shipping/__tests__/unit/reviewed-shipstation-confirmed-source.client.test.ts",
+              "caseName": "proves exact closed order and nonvoid source shipment, preserving no personal payload"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/inventory-availability-dispatch-source-command.integration.test.ts",
+              "caseName": "settles reviewed exact confirmed provider source on partial historical order with real publication fence"
+            }
+          ],
+          "remainingProof": "Preview exact historical records with live provider and current inventory owner evidence after deployment; approve specific ready sources independently. Never assert a provider lookup failure was a successful command or transfer current inventory."
         }
       ]
     },
