@@ -1000,6 +1000,83 @@
       "configuration": "verification/historical-shipstation-closed-custody/duplicate-receipt.cfg",
       "expected": "violation",
       "invariant": "OneReceipt"
+    },
+    {
+      "model": "verification/historical-confirmed-provider-custody/HistoricalConfirmedProviderCustody.tla",
+      "configuration": "verification/historical-confirmed-provider-custody/HistoricalConfirmedProviderCustody.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/historical-confirmed-provider-custody/HistoricalConfirmedProviderCustody.tla",
+      "configuration": "verification/historical-confirmed-provider-custody/ignore-explicit.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedCustody"
+    },
+    {
+      "model": "verification/historical-confirmed-provider-custody/HistoricalConfirmedProviderCustody.tla",
+      "configuration": "verification/historical-confirmed-provider-custody/ignore-closed-scope.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedCustody"
+    },
+    {
+      "model": "verification/historical-confirmed-provider-custody/HistoricalConfirmedProviderCustody.tla",
+      "configuration": "verification/historical-confirmed-provider-custody/ignore-nonvoid-package.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedCustody"
+    },
+    {
+      "model": "verification/historical-confirmed-provider-custody/HistoricalConfirmedProviderCustody.tla",
+      "configuration": "verification/historical-confirmed-provider-custody/ignore-whole-source.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedCustody"
+    },
+    {
+      "model": "verification/historical-confirmed-provider-custody/HistoricalConfirmedProviderCustody.tla",
+      "configuration": "verification/historical-confirmed-provider-custody/ignore-matched-carrier.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedCustody"
+    },
+    {
+      "model": "verification/historical-confirmed-provider-custody/HistoricalConfirmedProviderCustody.tla",
+      "configuration": "verification/historical-confirmed-provider-custody/ignore-complete-line.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedCustody"
+    },
+    {
+      "model": "verification/historical-confirmed-provider-custody/HistoricalConfirmedProviderCustody.tla",
+      "configuration": "verification/historical-confirmed-provider-custody/ignore-neutral.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedCustody"
+    },
+    {
+      "model": "verification/historical-confirmed-provider-custody/HistoricalConfirmedProviderCustody.tla",
+      "configuration": "verification/historical-confirmed-provider-custody/ignore-stale.cfg",
+      "expected": "violation",
+      "invariant": "FreshReview"
+    },
+    {
+      "model": "verification/historical-confirmed-provider-custody/HistoricalConfirmedProviderCustody.tla",
+      "configuration": "verification/historical-confirmed-provider-custody/change-history.cfg",
+      "expected": "violation",
+      "invariant": "PreserveHistory"
+    },
+    {
+      "model": "verification/historical-confirmed-provider-custody/HistoricalConfirmedProviderCustody.tla",
+      "configuration": "verification/historical-confirmed-provider-custody/omit-authority.cfg",
+      "expected": "violation",
+      "invariant": "DurableAuthority"
+    },
+    {
+      "model": "verification/historical-confirmed-provider-custody/HistoricalConfirmedProviderCustody.tla",
+      "configuration": "verification/historical-confirmed-provider-custody/duplicate-receipt.cfg",
+      "expected": "violation",
+      "invariant": "OneReceipt"
+    },
+    {
+      "model": "verification/historical-confirmed-provider-custody/HistoricalConfirmedProviderCustody.tla",
+      "configuration": "verification/historical-confirmed-provider-custody/ignore-historical-projection.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedCustody"
     }
   ]
 }
