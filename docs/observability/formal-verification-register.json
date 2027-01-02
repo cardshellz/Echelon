@@ -658,6 +658,11 @@
               "kind": "postgres",
               "file": "server/modules/inventory-planning/__tests__/integration/canonical-pick-case-break.integration.test.ts",
               "caseName": "exposes exact correction source quantities and blockers without changing inventory"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/canonical-pick-case-break.integration.test.ts",
+              "caseName": "counts missed-pick buckets atomically across READ COMMITTED ownership transitions"
             }
           ],
           "remainingProof": "Verify natural deployed missed-pick declaration and handoff to picker or inventory supervisor; show exact count and source evidence without a new provider action or stock mutation."
