@@ -7,6 +7,8 @@ import type { CanonicalClaimDispatchSourceOwner } from "../../inventory-planning
 import type { CanonicalClaimDispatchSourcePreparationOwner, CanonicalClaimDispatchPreparedSource } from "../../inventory-planning/inventory-availability-dispatch-source-command.port.api";
 import { canonicalClaimDispatchSourceRequestSchema, assertCommittedPartitionSiblingDispatchPg } from "../../inventory-planning/inventory-availability-dispatch-source-command.api";
 import { readHistoricalPostRefundSource, type ReviewedPostRefundCarrier } from "./reviewed-historical-post-refund-source";
+import { readHistoricalShipStationClosedSource } from "./reviewed-historical-shipstation-closed-source";
+import type { ReviewedShipStationClosedOrder } from "@shared/types/reviewed-shipstation-closed-order";
 
 const id = z.number().int().positive().max(2_147_483_647);
 const bigintId = z.string().regex(/^[1-9][0-9]{0,18}$/);
@@ -57,10 +59,18 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
   constructor(private readonly reviewedHistorical = false,
     private readonly allowHistoricalSiblingWait = false,
     private readonly allowHistoricalPartitionMember = false,
-    private readonly allowHistoricalPostRefundCancelledSource = false) {}
+    private readonly allowHistoricalPostRefundCancelledSource = false,
+    private readonly reviewedShipStationClosedOrder?: ReviewedShipStationClosedOrder) {}
 
   async historicalProof(client: Parameters<CanonicalClaimDispatchSourceOwner["lockDispatchSource"]>[0]["client"],
     command: import("@shared/types/inventory-availability-dispatch").CanonicalClaimDispatchCommand, locked: boolean) {
+    if (this.reviewedShipStationClosedOrder) {
+      requireFact(this.reviewedHistorical && !this.allowHistoricalPostRefundCancelledSource && !this.allowHistoricalPartitionMember
+        && command.physicalShipmentId === null && command.physicalShipmentItemId === null,
+        "HISTORICAL_SHIPSTATION_CLOSED_SOURCE_UNPROVEN", "Provider closure must not be represented as a physical shipment");
+      const shipStationClosedOrder=await readHistoricalShipStationClosedSource(client,command,this.reviewedShipStationClosedOrder,locked);
+      return {shipStationClosedOrder,allocation:null,partition:null};
+    }
     requireFact(this.reviewedHistorical && command.physicalShipmentId !== null && command.physicalShipmentItemId !== null,
       "HISTORICAL_DISPATCH_PHYSICAL_MISSING", "Reviewed historical dispatch requires exact physical identity");
     const ids = { sourceShipmentItemId: command.sourceShipmentItemId,
@@ -156,7 +166,9 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
       !this.allowHistoricalPartitionMember&&header.status==="cancelled"&&header.cancelled&&!header.requires_review;
     requireFact(!this.allowHistoricalPostRefundCancelledSource||postRefundCancelled,"WMS_DISPATCH_NOT_AUTHORIZED",
       "Explicit post-refund repair requires the cancelled historical source");
-    requireFact((postRefundCancelled||(header.status === "shipped" && !header.cancelled && (!header.requires_review || this.reviewedHistorical))) && !header.voided
+    const providerClosed=this.reviewedHistorical&&this.reviewedShipStationClosedOrder!==undefined&&!this.allowHistoricalPartitionMember&&!this.allowHistoricalPostRefundCancelledSource&&header.status==="queued"&&!header.cancelled&&!header.requires_review;
+    requireFact(!this.reviewedShipStationClosedOrder||providerClosed,"HISTORICAL_SHIPSTATION_CLOSED_SOURCE_UNPROVEN","Provider closure requires the sole queued legacy header");
+    requireFact((providerClosed||postRefundCancelled||(header.status === "shipped" && !header.cancelled && (!header.requires_review || this.reviewedHistorical))) && !header.voided
       && header.shipment_purpose === "customer_fulfillment" && header.replaces_shipment_id === null,
     "WMS_DISPATCH_NOT_AUTHORIZED", "Dispatch requires an unheld, shipped customer source without cancellation, replacement or review");
 
@@ -224,7 +236,10 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
       partitioned = true;
     }
     requireFact(physicalRows.rows.length <= 1, "WMS_DISPATCH_PHYSICAL_CONFLICT", "Multiple physical items claim the same source; split-source partition requires review");
-    if (this.reviewedHistorical) requireFact(physicalRows.rows.length === 1,
+    if(providerClosed) {
+      requireFact(physicalRows.rows.length===0&&source.from_location_id!==null,"HISTORICAL_SHIPSTATION_CLOSED_SOURCE_UNPROVEN","Provider closure cannot infer a source bin or bypass physical custody");
+      await readHistoricalShipStationClosedSource(client,command,this.reviewedShipStationClosedOrder!,locked);
+    } else if (this.reviewedHistorical) requireFact(physicalRows.rows.length === 1,
       "HISTORICAL_DISPATCH_PHYSICAL_MISSING", "Historical settlement requires one exact persisted physical item");
     let physicalQuantity: string | null = null;
     let physicalShipmentId: string | null = null;

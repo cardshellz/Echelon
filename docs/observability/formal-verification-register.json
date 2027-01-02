@@ -974,6 +974,69 @@
             }
           ],
           "remainingProof": "Read-only exact deployed owner previews of unaffected historical lines, separate scoped approval and independent receipts. Preserve actual refunded and current unshipped lines. The empty queued combined header is a separate projection issue."
+        },
+        {
+          "invariant": "Explicit historical ShipStation operational closure requires a fresh exact shipped provider order, whole unchanged source membership, no provider or local shipment identity, paid complete commercial authority, and no competing work. Settlement consumes only already picked custody, preserves stock, costs, refunds and channel exposure, and records reviewed provider authority without fabricating physical or carrier possession.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/inventory-availability-dispatch-source-command.integration.test.ts",
+              "caseName": "previews exact provider operational closure without fabricated physical package or writes"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/inventory-availability-dispatch-source-command.integration.test.ts",
+              "caseName": "review hash fences provider observation change without a write"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/inventory-availability-dispatch-source-command.integration.test.ts",
+              "caseName": "settles externally closed ShipStation order with durable authority and neutral publication"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.tla",
+              "configuration": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.cfg",
+              "caseName": "NoUnprovedCustody"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.tla",
+              "configuration": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.cfg",
+              "caseName": "FreshReview"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.tla",
+              "configuration": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.cfg",
+              "caseName": "NoOwnerChange"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.tla",
+              "configuration": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.cfg",
+              "caseName": "NoFabricatedPhysical"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.tla",
+              "configuration": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.cfg",
+              "caseName": "DurableAuthority"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.tla",
+              "configuration": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.cfg",
+              "caseName": "OneReceipt"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.tla",
+              "configuration": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.cfg",
+              "caseName": "ConservePicked"
+            }
+          ],
+          "remainingProof": "Exact deployed read-only provider and owner preview on the historical cohort; separate scoped approval and verified neutral receipts. A queued obsolete projection remains separate from the closed order evidence."
         }
       ]
     },
