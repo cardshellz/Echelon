@@ -394,6 +394,7 @@ export const wmsReconciliationSource: ControlTowerSourceAdapter<Record<string, u
   sourceNamespace: "wms.reconciliation_exceptions",
   sourceType: "reconciliation_exception",
   projectionVersion: 2,
+  resumeTruncatedScan: true,
   async loadPage(client, _now, page) {
     const result = await client.query(`
       SELECT

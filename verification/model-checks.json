@@ -1112,6 +1112,35 @@
       "configuration": "verification/allocated-commercial-echo/duplicate-carrier.cfg",
       "expected": "violation",
       "invariant": "OnePhysicalReceipt"
+    },
+    {
+      "model": "verification/control-tower-segmented-projection/ControlTowerSegmentedProjection.tla",
+      "configuration": "verification/control-tower-segmented-projection/ControlTowerSegmentedProjection.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/control-tower-segmented-projection/ControlTowerSegmentedProjection.tla",
+      "configuration": "verification/control-tower-segmented-projection/resolve-partial.cfg",
+      "expected": "violation",
+      "invariant": "NoUnseenResolution"
+    },
+    {
+      "model": "verification/control-tower-segmented-projection/ControlTowerSegmentedProjection.tla",
+      "configuration": "verification/control-tower-segmented-projection/partial-commit.cfg",
+      "expected": "violation",
+      "invariant": "AtomicWindowWrites"
+    },
+    {
+      "model": "verification/control-tower-segmented-projection/ControlTowerSegmentedProjection.tla",
+      "configuration": "verification/control-tower-segmented-projection/advance-on-failure.cfg",
+      "expected": "violation",
+      "invariant": "NoFailedAdvance"
+    },
+    {
+      "model": "verification/control-tower-segmented-projection/ControlTowerSegmentedProjection.tla",
+      "configuration": "verification/control-tower-segmented-projection/skip-resume.cfg",
+      "expected": "violation",
+      "invariant": "DurableContinuation"
     }
   ]
 }

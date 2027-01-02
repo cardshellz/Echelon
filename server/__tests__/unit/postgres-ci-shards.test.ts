@@ -335,6 +335,7 @@ describe("PostgreSQL CI coverage and isolation", () => {
       "server/modules/dropship/__tests__/integration/dropship-batch4-immutability-and-ledger.integration.test.ts",
       "server/modules/dropship/__tests__/integration/dropship-admin-reset-review.integration.test.ts",
       "server/modules/operations/__tests__/integration/control-tower-reconciliation-source.integration.test.ts",
+      "server/modules/operations/__tests__/integration/control-tower-bounded-persistence.integration.test.ts",
       "server/modules/operations/__tests__/integration/picking-diagnostic.integration.test.ts",
       // Exact disposable owner-fence migrations and order-edit push classification must run in CI.
       "server/modules/wms/__tests__/integration/current-short-pick-receipt-migration.integration.test.ts",

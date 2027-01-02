@@ -76,6 +76,8 @@ export interface ControlTowerSourceAdapter<Row = Record<string, unknown>> {
   sourceNamespace: string;
   sourceType: string;
   projectionVersion: number;
+  /** Opt-in only for durable, strictly ascending numeric source identities. */
+  resumeTruncatedScan?: true;
   loadPage: (
     client: QueryClient,
     now: Date,

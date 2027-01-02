@@ -852,6 +852,7 @@ export async function getControlTowerV2Detail(params: {
             rows_resolved,
             rows_failed,
             source_watermark,
+            cursor,
             error_code,
             error_message
           FROM operations.control_tower_source_runs
@@ -913,6 +914,7 @@ export async function getControlTowerV2Sources(client: QueryClient) {
         rows_resolved,
         rows_failed,
         source_watermark,
+        cursor,
         error_code,
         error_message
       FROM operations.control_tower_source_runs
