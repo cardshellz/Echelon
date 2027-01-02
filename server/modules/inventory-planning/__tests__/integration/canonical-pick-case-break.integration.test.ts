@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { drizzle } from "drizzle-orm/node-postgres";
+import { sql } from "drizzle-orm";
 import { getTableConfig } from "drizzle-orm/pg-core";
 import { replenRules, replenTierDefaults, warehouseSettings } from "@shared/schema";
 import { canonicalJson } from "@shared/utils/canonical-json";
@@ -14,7 +15,7 @@ import { costEvidenceTransactionFromPg } from "../../../inventory/infrastructure
 import { ensureLotCostQuantityBasis } from "../../../inventory/infrastructure/cost-quantity.repository";
 import { PostgresInventoryAvailabilityClaimRepository } from "../../infrastructure/inventory-availability-claim.repository";
 import { PickCorrectionService } from "../../../orders/application/pick-correction.service";
-import { getFlowBucketSamples } from "../../../oms/application/flow-waterfall.service";
+import { FLOW_ISSUES, getFlowBucketSamples, getPickCorrectionBucketCounts } from "../../../oms/application/flow-waterfall.service";
 import { observeMissingPick } from "../../../wms/infrastructure/pick-correction.repository";
 import { PostgresCanonicalClaimDispatchRepository } from "../../infrastructure/inventory-availability-dispatch.repository";
 import { WmsCanonicalClaimDispatchSourceOwner } from "../../../wms/infrastructure/canonical-claim-dispatch-source";
@@ -768,6 +769,47 @@ suite.sequential("canonical picker case conversions with active quantity authori
     await context.pool.query("UPDATE wms.pick_corrections SET state='resolved' WHERE id=$1",[id]);
     await check(null);
   });
+  it("counts missed-pick buckets atomically across READ COMMITTED ownership transitions", async () => {
+    await context.pool.query(`UPDATE wms.orders SET warehouse_status='shipped' WHERE id=2;
+      UPDATE wms.order_items SET fulfilled_quantity=2 WHERE id=21;
+      INSERT INTO wms.physical_shipments(id,provider,provider_physical_shipment_id,status) VALUES(20,'shipstation','missed-pick-count-race','shipped');`);
+    await observeMissingPick(drizzle(context.pool),{orderItemId:21,physicalShipmentId:20,declaredQuantity:2,pickedQuantity:0,occurredAt:now});
+    const id=(await context.pool.query("SELECT id FROM wms.pick_corrections WHERE order_item_id=21")).rows[0].id;
+    const picker="PICK_CORRECTION_PICKER_ACTION_REQUIRED";
+    const inventory="PICK_CORRECTION_INVENTORY_BLOCKED";
+    const cancelled="PICK_CORRECTION_CANCELLED_ORDER_REVIEW";
+    const reader=await context.pool.connect();
+    try {
+      // Reader uses default READ COMMITTED, as the actual waterfall does.
+      // Independent writer commits on the pool between the old separate statements.
+      await reader.query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY");
+      const db=drizzle(reader);
+      const legacyCount=async(code:string)=>{
+        const def=FLOW_ISSUES.find(issue=>issue.code===code)!;
+        const result=await db.execute(def.count(sql`NOW()`));
+        return Number(result.rows[0]?.count);
+      };
+      expect(await getPickCorrectionBucketCounts(db)).toEqual({[picker]:1,[inventory]:0,[cancelled]:0});
+      const beforePicker=await legacyCount(picker);
+      await context.pool.query("UPDATE wms.pick_corrections SET state='picking_required',answer='yes',assigned_picker_id='picker' WHERE id=$1",[id]);
+      const afterInventory=await legacyCount(inventory);
+      // Counterexample: two individually correct old counts report one correction twice.
+      expect(beforePicker+afterInventory).toBe(2);
+      expect(await getPickCorrectionBucketCounts(db)).toEqual({[picker]:0,[inventory]:1,[cancelled]:0});
+      const beforeCancelled=await legacyCount(cancelled);
+      await context.pool.query("UPDATE wms.orders SET warehouse_status='cancelled' WHERE id=2");
+      const afterInventoryCancellation=await legacyCount(inventory);
+      // Counterexample: a cancellation between independent reads can lose the row.
+      expect(beforeCancelled+afterInventoryCancellation).toBe(0);
+      const before=await evidence();
+      expect(await getPickCorrectionBucketCounts(db)).toEqual({[picker]:0,[inventory]:0,[cancelled]:1});
+      expect(await evidence()).toEqual(before);
+    } finally {
+      await reader.query("ROLLBACK").catch(()=>{});
+      reader.release();
+    }
+  });
+
   it("exposes exact correction source quantities and blockers without changing inventory", async () => {
     await context.pool.query(`UPDATE wms.orders SET warehouse_status='shipped' WHERE id=2;
       UPDATE wms.order_items SET fulfilled_quantity=2 WHERE id=21;

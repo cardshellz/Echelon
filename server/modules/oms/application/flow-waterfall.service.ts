@@ -21,7 +21,7 @@
  * Guidance is written in plain operator language (no table/column names).
  */
 
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import { omsWarehouseCancellationSql } from "../infrastructure/order-merchandise-state.sql";
 import { schedulerIsDisabled } from "../../../infrastructure/scheduler-config";
 import {
@@ -338,6 +338,41 @@ const DEAD_LETTER_LABELS: Record<string, string> = {
 // The retry-queue dead-letters are NOT one entry here — they're generated as one
 // issue PER reason code (see DEAD_LETTER_REASONS below) and appended, so each shows
 // as its own drillable bucket at the stage where it actually fails.
+const PICK_CORRECTION_BUCKETS = {
+  PICK_CORRECTION_PICKER_ACTION_REQUIRED: sql`c.state<>'resolved' AND wo.warehouse_status<>'cancelled'
+    AND (c.state<>'picking_required' OR c.answer IS DISTINCT FROM 'yes')`,
+  PICK_CORRECTION_INVENTORY_BLOCKED: sql`c.state='picking_required' AND c.answer='yes' AND wo.warehouse_status<>'cancelled'`,
+  PICK_CORRECTION_CANCELLED_ORDER_REVIEW: sql`c.state<>'resolved' AND wo.warehouse_status='cancelled'`,
+} as const;
+type PickCorrectionBucket = keyof typeof PICK_CORRECTION_BUCKETS;
+function isPickCorrectionBucket(code: string): code is PickCorrectionBucket {
+  return Object.hasOwn(PICK_CORRECTION_BUCKETS, code);
+}
+const PICK_CORRECTION_FROM = sql`FROM wms.pick_corrections c JOIN wms.order_items oi ON oi.id=c.order_item_id
+  JOIN wms.orders wo ON wo.id=oi.order_id`;
+function pickCorrectionCount(code: PickCorrectionBucket) {
+  return sql`SELECT COUNT(*)::int AS count ${PICK_CORRECTION_FROM} WHERE ${PICK_CORRECTION_BUCKETS[code]}`;
+}
+
+/** All three mutually exclusive buckets must observe the same statement snapshot,
+ * even at READ COMMITTED. Other waterfall observations retain independent timing. */
+export async function getPickCorrectionBucketCounts(tx: { execute: (query: SQL) => PromiseLike<unknown> }): Promise<Record<PickCorrectionBucket, number>> {
+  const result = await tx.execute(sql`SELECT
+    COUNT(*) FILTER (WHERE ${PICK_CORRECTION_BUCKETS.PICK_CORRECTION_PICKER_ACTION_REQUIRED})::int AS picker,
+    COUNT(*) FILTER (WHERE ${PICK_CORRECTION_BUCKETS.PICK_CORRECTION_INVENTORY_BLOCKED})::int AS inventory,
+    COUNT(*) FILTER (WHERE ${PICK_CORRECTION_BUCKETS.PICK_CORRECTION_CANCELLED_ORDER_REVIEW})::int AS cancelled
+    ${PICK_CORRECTION_FROM}`);
+  const row = rows(result)[0];
+  if (!row || ![row.picker, row.inventory, row.cancelled].every((v) => Number.isSafeInteger(v) && v >= 0)) {
+    throw new Error("Missed-pick bucket counts are unavailable");
+  }
+  return {
+    PICK_CORRECTION_PICKER_ACTION_REQUIRED: row.picker,
+    PICK_CORRECTION_INVENTORY_BLOCKED: row.inventory,
+    PICK_CORRECTION_CANCELLED_ORDER_REVIEW: row.cancelled,
+  };
+}
+
 const BASE_ISSUES: FlowIssueDef[] = [
   // ---- intake ----
   {
@@ -708,9 +743,7 @@ const BASE_ISSUES: FlowIssueDef[] = [
     message: "Shipped items need a pick confirmation or corrective scan",
     why: "The shipping provider reported these items shipped before the inventory pick was recorded. Shipping is not blocked or replayed. Resolve the existing picker correction; confirmed shipments that cannot post inventory move to the inventory-review queue.",
     remediation: "MANUAL_REVIEW", replaySafe: false,
-    count: () => sql`SELECT COUNT(*)::int AS count FROM wms.pick_corrections c JOIN wms.order_items oi ON oi.id=c.order_item_id
-      JOIN wms.orders wo ON wo.id=oi.order_id WHERE c.state<>'resolved' AND wo.warehouse_status<>'cancelled'
-        AND (c.state<>'picking_required' OR c.answer IS DISTINCT FROM 'yes')`,
+    count: () => pickCorrectionCount("PICK_CORRECTION_PICKER_ACTION_REQUIRED"),
     sample: () => sql`WITH correction_sample AS MATERIALIZED (
       SELECT c.id AS correction_id,c.revision AS correction_revision,c.physical_shipment_id::text AS physical_shipment_id,
         wo.order_number,wo.warehouse_status,wo.warehouse_id,oi.id AS order_item_id,oi.sku,oi.location,oi.status AS item_status,
@@ -726,8 +759,7 @@ const BASE_ISSUES: FlowIssueDef[] = [
           WHEN c.state='picking_required' AND c.answer='no' THEN 'Complete the assigned correction only for the exact outstanding item. Do not reopen or resend the original shipment.'
           ELSE 'Review the existing correction ownership and exact shipment evidence; do not guess stock movements.' END AS next_action
       FROM wms.pick_corrections c JOIN wms.order_items oi ON oi.id=c.order_item_id JOIN wms.orders wo ON wo.id=oi.order_id
-      WHERE c.state<>'resolved' AND wo.warehouse_status<>'cancelled'
-        AND (c.state<>'picking_required' OR c.answer IS DISTINCT FROM 'yes')
+      WHERE ${PICK_CORRECTION_BUCKETS.PICK_CORRECTION_PICKER_ACTION_REQUIRED}
       ORDER BY c.created_at,c.id LIMIT 50
     )
     SELECT sample.*, 'warehouse_picker' AS action_owner,evidence.reserved_source_qty,evidence.resources_truncated,evidence.reservation_evidence
@@ -739,8 +771,7 @@ const BASE_ISSUES: FlowIssueDef[] = [
     message: "Cancelled orders retain unresolved shipment pick corrections",
     why: "Cancellation does not establish where inventory sits. Do not send the order back to the picker or release stock automatically; reconcile shipment, refund and source custody through the inventory owner.",
     remediation: "MANUAL_REVIEW", replaySafe: false,
-    count: () => sql`SELECT COUNT(*)::int AS count FROM wms.pick_corrections c JOIN wms.order_items oi ON oi.id=c.order_item_id
-      JOIN wms.orders wo ON wo.id=oi.order_id WHERE c.state<>'resolved' AND wo.warehouse_status='cancelled'`,
+    count: () => pickCorrectionCount("PICK_CORRECTION_CANCELLED_ORDER_REVIEW"),
     sample: () => sql`WITH correction_sample AS MATERIALIZED (
       SELECT c.id AS correction_id,c.revision AS correction_revision,c.physical_shipment_id::text AS physical_shipment_id,
         wo.order_number,wo.warehouse_status,wo.warehouse_id,oi.id AS order_item_id,oi.sku,oi.location,oi.status AS item_status,
@@ -749,7 +780,7 @@ const BASE_ISSUES: FlowIssueDef[] = [
         c.updated_at AS at,c.review_reason,'CANCELLED_ORDER_CUSTODY_REVIEW' AS evidence_required,
         'Reconcile exact shipment, refund, source inventory and prior postings. Do not reopen this order, replay a shipment or release stock blindly.' AS next_action
       FROM wms.pick_corrections c JOIN wms.order_items oi ON oi.id=c.order_item_id JOIN wms.orders wo ON wo.id=oi.order_id
-      WHERE c.state<>'resolved' AND wo.warehouse_status='cancelled' ORDER BY c.created_at,c.id LIMIT 50
+      WHERE ${PICK_CORRECTION_BUCKETS.PICK_CORRECTION_CANCELLED_ORDER_REVIEW} ORDER BY c.created_at,c.id LIMIT 50
     )
     SELECT sample.*, 'inventory_control' AS action_owner,evidence.reserved_source_qty,evidence.resources_truncated,evidence.reservation_evidence
     FROM correction_sample sample CROSS JOIN LATERAL (${correctionReservationEvidenceSql(sql`sample.order_item_id`)}) evidence
@@ -760,7 +791,7 @@ const BASE_ISSUES: FlowIssueDef[] = [
     message: "Picks confirmed as shipped are waiting on inventory",
     why: "A picker confirmed these items shipped, but the inventory record could not post yet. The saved reason and exact outstanding source reservations identify what must be reviewed. Do not release already-shipped stock or invent a historical conversion or lot. Current unpicked demand remains a separate commitment.",
     remediation: "MANUAL_REVIEW", replaySafe: false,
-    count: () => sql`SELECT COUNT(*)::int AS count FROM wms.pick_corrections c JOIN wms.order_items oi ON oi.id = c.order_item_id JOIN wms.orders wo ON wo.id = oi.order_id WHERE c.state = 'picking_required' AND c.answer = 'yes' AND wo.warehouse_status <> 'cancelled'`,
+    count: () => pickCorrectionCount("PICK_CORRECTION_INVENTORY_BLOCKED"),
     sample: () => sql`WITH correction_sample AS MATERIALIZED (
       SELECT c.id AS correction_id, c.revision AS correction_revision, c.physical_shipment_id::text AS physical_shipment_id,
         wo.order_number, wo.warehouse_id, wo.warehouse_status, oi.id AS order_item_id, oi.sku, oi.location,
@@ -771,7 +802,7 @@ const BASE_ISSUES: FlowIssueDef[] = [
         c.assigned_picker_id IS NOT NULL AS picker_assigned
       FROM wms.pick_corrections c JOIN wms.order_items oi ON oi.id=c.order_item_id
       JOIN wms.orders wo ON wo.id=oi.order_id
-      WHERE c.state='picking_required' AND c.answer='yes' AND wo.warehouse_status<>'cancelled'
+      WHERE ${PICK_CORRECTION_BUCKETS.PICK_CORRECTION_INVENTORY_BLOCKED}
       ORDER BY c.created_at,c.id LIMIT 50
     )
     SELECT sample.*, 'inventory_control' AS action_owner, evidence.reserved_source_qty, evidence.resources_truncated, evidence.reservation_evidence,
@@ -1632,10 +1663,16 @@ export async function getFlowWaterfall(db: any, opts: { windowDays?: number } = 
     // queue_failure (dead-letter) buckets read from dlMap; everything else self-counts. ----
     const bc: Record<string, number> = {};
     const allIssues: FlowIssue[] = [];
+    // The correction buckets are a partition; a single SQL statement prevents
+    // double-counting or omission when a picker answer/cancellation commits between counts.
+    let correctionCounts: Record<PickCorrectionBucket, number> | undefined;
     for (const def of FLOW_ISSUES) {
-      const count = def.kind === "queue_failure"
-        ? (dlMap[def.code] ?? 0)
-        : num(await withFlowQueryContext(`issue:${def.code}`, () => tx.execute(def.count(win))));
+      let count: number;
+      if (def.kind === "queue_failure") count = dlMap[def.code] ?? 0;
+      else if (isPickCorrectionBucket(def.code)) {
+        correctionCounts ??= await withFlowQueryContext("issue:pick_correction_partition", () => getPickCorrectionBucketCounts(tx));
+        count = correctionCounts[def.code];
+      } else count = num(await withFlowQueryContext(`issue:${def.code}`, () => tx.execute(def.count(win))));
       bc[def.code] = count;
       allIssues.push({
         code: def.code, kind: def.kind, severity: def.severity, stage: def.stage,
