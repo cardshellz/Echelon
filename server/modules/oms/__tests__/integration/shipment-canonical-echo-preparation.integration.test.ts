@@ -51,6 +51,62 @@ describeDatabase.sequential("canonical shipment echo exact-source PostgreSQL pre
     await pool.query(`INSERT INTO oms.channel_fulfillment_pushes VALUES(90,70,'shopify',11,'201','success');
       INSERT INTO oms.channel_fulfillment_push_items VALUES(92,90,'line-1',2,71);`);
   }
+  async function allocatedPush(split: boolean) {
+    await push();
+    await pool.query(`
+      INSERT INTO wms.package_allocation_source_lines VALUES(301,50,30,${split ? 4 : 2});
+      INSERT INTO wms.package_allocation_entries VALUES(302,303,304,301,305,2,'primary_transfer','package');
+      INSERT INTO wms.package_allocation_effect_intents VALUES(306,303,304,301,${split ? 305 : "NULL"},2,'commercial_fulfillment',false);
+      INSERT INTO oms.package_allocation_commercial_fulfillment_activations VALUES(90,303);
+      UPDATE wms.physical_shipment_items SET legacy_wms_shipment_item_id=NULL,package_allocation_entry_id=302,
+        wms_order_item_id=50,product_variant_id=30 WHERE id=71;
+      UPDATE oms.channel_fulfillment_push_items SET package_allocation_effect_intent_id=306 WHERE id=92;
+      ${split ? "UPDATE wms.outbound_shipment_items SET qty=4 WHERE id=1;" : ""}
+    `);
+  }
+
+  it.each([false,true])("acknowledges exact activated allocation echo without inventory work or legacy pointer (split=%s)",async split=>{
+    await allocatedPush(split);
+    const before=(await pool.query("SELECT * FROM wms.outbound_shipment_items ORDER BY id")).rows;
+    const ledgerBefore=(await pool.query("SELECT * FROM inventory.inventory_transactions ORDER BY id")).rows;
+    const first=await prepare();
+    expect(first).toMatchObject({sourceEcho:true,allocatedCommercialEcho:true,physicalShipmentId:70,inventoryItems:[],cancellationCandidates:[]});
+    expect(await prepare()).toEqual(first);
+    expect((await pool.query("SELECT physical_shipment_item_id,legacy_wms_shipment_item_id FROM oms.channel_fulfillment_receipt_items")).rows)
+      .toEqual([{physical_shipment_item_id:71,legacy_wms_shipment_item_id:null}]);
+    await repository.attachPhysicalShipment(91,70,"lease-1",now);
+    expect((await pool.query("SELECT * FROM wms.outbound_shipment_items ORDER BY id")).rows).toEqual(before);
+    expect((await pool.query("SELECT * FROM inventory.inventory_transactions ORDER BY id")).rows).toEqual(ledgerBefore);
+  });
+  it("does not accept a persisted conflicting legacy binding on an allocated echo",async()=>{
+    await allocatedPush(false); await prepare();
+    await pool.query("UPDATE oms.channel_fulfillment_receipt_items SET legacy_wms_shipment_item_id=999");
+    await expect(prepare()).rejects.toMatchObject({code:"PACKAGE_ITEM_CONFLICT"});
+    expect((await pool.query("SELECT legacy_wms_shipment_item_id,physical_shipment_item_id FROM oms.channel_fulfillment_receipt_items")).rows)
+      .toEqual([{legacy_wms_shipment_item_id:999,physical_shipment_item_id:71}]);
+  });
+  it("recognizes an aggregate source-level commercial intent without treating split quantity as inventory to post",async()=>{
+    await allocatedPush(true);
+    await pool.query("UPDATE wms.package_allocation_effect_intents SET package_allocation_package_binding_id=NULL,quantity=4");
+    expect(await prepare()).toMatchObject({sourceEcho:true,allocatedCommercialEcho:true,inventoryItems:[]});
+  });
+  it.each([
+    ["missing activation","DELETE FROM oms.package_allocation_commercial_fulfillment_activations"],
+    ["wrong activation plan","UPDATE oms.package_allocation_commercial_fulfillment_activations SET package_allocation_plan_id=999"],
+    ["wrong intent","UPDATE wms.package_allocation_effect_intents SET effect_type='inventory_consumption'"],
+    ["wrong source line","UPDATE wms.package_allocation_source_lines SET order_item_id=999"],
+    ["wrong product variant","UPDATE wms.package_allocation_source_lines SET product_variant_id=999"],
+    ["wrong package binding","UPDATE wms.package_allocation_effect_intents SET package_allocation_package_binding_id=999"],
+    ["replaced physical item","UPDATE wms.physical_shipment_items SET label_replacement_source_item_id=1"],
+    ["unshipped physical item","UPDATE wms.physical_shipments SET status='labeled'"],
+    ["allocation quantity conflict","UPDATE wms.package_allocation_entries SET quantity=1"],
+    ["missing commercial effect intent","UPDATE oms.channel_fulfillment_push_items SET package_allocation_effect_intent_id=NULL"],
+    ["legacy pointer mixed with allocation","UPDATE wms.physical_shipment_items SET legacy_wms_shipment_item_id=1"],
+  ])("refuses allocated echo with %s",async (_name,mutation)=>{
+    await allocatedPush(false); await pool.query(mutation);
+    await expect(prepare()).rejects.toMatchObject({code:"ECHO_COMMAND_CONFLICT"});
+    expect((await pool.query("SELECT * FROM oms.channel_fulfillment_receipt_items")).rows).toEqual([]);
+  });
   function expected() {
     return { legacyWmsShipmentId: 1, legacyWmsShipmentItemId: 1, wmsOrderId: 40, wmsOrderItemId: 50,
       productVariantId: 30, warehouseLocationId: null, quantity: 2, deductFromOnHandOnly: false };

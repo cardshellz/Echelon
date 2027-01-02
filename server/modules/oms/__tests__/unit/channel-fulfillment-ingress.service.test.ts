@@ -314,6 +314,29 @@ describe("channel fulfillment ingress", () => {
     expect(result).toMatchObject({ processingStatus: "ignored", sourceEcho: true });
   });
 
+  it("acknowledges an activated commercial allocation echo without taking carrier inventory authority",async()=>{
+    const repository=repositoryMock(prepared({sourceEcho:true,allocatedCommercialEcho:true,physicalShipmentId:701,
+      materializationIdentity:null,legacyWmsShipmentIds:[],inventoryItems:[],cancellationCandidates:[],partialOverlapShipmentIds:[]}));
+    const deps=dependencies(repository);
+    const result=await createChannelFulfillmentIngressService(deps).process(input());
+    expect(result).toMatchObject({processingStatus:"ignored",sourceEcho:true,inventoryFailures:0});
+    expect(deps.inventory.recordShipment).not.toHaveBeenCalled();
+    expect(deps.authority.recordPhysicalPackage).not.toHaveBeenCalled();
+    expect(deps.cancelEngineShipment).not.toHaveBeenCalled();
+    expect(repository.completeReceipt).toHaveBeenCalledWith(expect.objectContaining({processingStatus:"ignored",
+      metadata:{sourceEcho:true,allocatedCommercialEcho:true,inventoryAuthority:"carrier_dispatch"}}));
+  });
+
+  it("refuses an allocated commercial acknowledgement carrying an inventory command",async()=>{
+    const repository=repositoryMock(prepared({sourceEcho:true,allocatedCommercialEcho:true,physicalShipmentId:701,
+      materializationIdentity:null,legacyWmsShipmentIds:[],cancellationCandidates:[],partialOverlapShipmentIds:[]}));
+    const deps=dependencies(repository);
+    const result=await createChannelFulfillmentIngressService(deps).process(input());
+    expect(result).toMatchObject({processingStatus:"review"});
+    expect(deps.inventory.recordShipment).not.toHaveBeenCalled();
+    expect(deps.authority.recordPhysicalPackage).not.toHaveBeenCalled();
+    expect(deps.authority.projectPhysicalPackage).not.toHaveBeenCalled();
+  });
   it("adopts the existing shipping-provider package identity for a channel acknowledgement", async () => {
     const repository = repositoryMock(prepared({
       sourceEcho: true,

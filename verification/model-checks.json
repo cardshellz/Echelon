@@ -1000,6 +1000,41 @@
       "configuration": "verification/historical-shipstation-closed-custody/duplicate-receipt.cfg",
       "expected": "violation",
       "invariant": "OneReceipt"
+    },
+    {
+      "model": "verification/allocated-commercial-echo/AllocatedCommercialEcho.tla",
+      "configuration": "verification/allocated-commercial-echo/AllocatedCommercialEcho.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/allocated-commercial-echo/AllocatedCommercialEcho.tla",
+      "configuration": "verification/allocated-commercial-echo/unproven-echo.cfg",
+      "expected": "violation",
+      "invariant": "ExactEcho"
+    },
+    {
+      "model": "verification/allocated-commercial-echo/AllocatedCommercialEcho.tla",
+      "configuration": "verification/allocated-commercial-echo/echo-inventory.cfg",
+      "expected": "violation",
+      "invariant": "NoEchoInventory"
+    },
+    {
+      "model": "verification/allocated-commercial-echo/AllocatedCommercialEcho.tla",
+      "configuration": "verification/allocated-commercial-echo/clear-missed-pick.cfg",
+      "expected": "violation",
+      "invariant": "MissedPicksRemainVisible"
+    },
+    {
+      "model": "verification/allocated-commercial-echo/AllocatedCommercialEcho.tla",
+      "configuration": "verification/allocated-commercial-echo/no-carrier-proof.cfg",
+      "expected": "violation",
+      "invariant": "CarrierOwnsPhysicalDispatch"
+    },
+    {
+      "model": "verification/allocated-commercial-echo/AllocatedCommercialEcho.tla",
+      "configuration": "verification/allocated-commercial-echo/duplicate-carrier.cfg",
+      "expected": "violation",
+      "invariant": "OnePhysicalReceipt"
     }
   ]
 }

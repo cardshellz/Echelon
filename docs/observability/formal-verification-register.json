@@ -376,6 +376,33 @@
       "acceptance": "not_verified",
       "requirements": [
         {
+          "invariant": "A channel echo of an exact activated package-allocation commercial command only acknowledges the matching physical and commercial line, not inventory posting. No duplicate source is created or inventory dispatch replayed; independent carrier custody and missed-pick review remain authoritative.",
+          "evidence": [
+            {
+              "kind": "bounded_model",
+              "file": "verification/allocated-commercial-echo/AllocatedCommercialEcho.tla",
+              "configuration": "verification/allocated-commercial-echo/AllocatedCommercialEcho.cfg",
+              "caseName": "NoEchoInventory"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/oms/__tests__/integration/shipment-canonical-echo-preparation.integration.test.ts",
+              "caseName": "recognizes an aggregate source-level commercial intent without treating split quantity as inventory to post"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/oms/__tests__/integration/shipment-canonical-echo-preparation.integration.test.ts",
+              "caseName": "does not accept a persisted conflicting legacy binding on an allocated echo"
+            },
+            {
+              "kind": "unit",
+              "file": "server/modules/oms/__tests__/unit/channel-fulfillment-ingress.service.test.ts",
+              "caseName": "refuses an allocated commercial acknowledgement carrying an inventory command"
+            }
+          ],
+          "remainingProof": "Observe ordinary deployed exact activated channel confirmations and carrier/correction outcomes independently; historical review receipts still need separate scoped reconciliation. Do not infer physical stock posting from an ignored echo."
+        },
+        {
           "invariant": "An existing OMS line whose locked channel observation is stale is not re-resolved or written; a fresh conflicting catalog identity still fails closed. Shopify update ingestion errors retain a finite operation and classification through retry persistence.",
           "evidence": [
             {
