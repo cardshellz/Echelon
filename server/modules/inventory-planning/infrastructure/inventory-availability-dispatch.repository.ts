@@ -120,7 +120,7 @@ export class PostgresCanonicalClaimDispatchRepository implements CanonicalClaimD
    */
   async dispatchPrepared(
     prepareCommand: (client: PoolClient) => Promise<CanonicalClaimDispatchCommand>,
-    review?: { expectedHash: string; proof: ReviewedCanonicalDispatchProof; publicationPolicy?: HistoricalDispatchPublicationPolicy },
+    review?: { expectedHash: string; proof: ReviewedCanonicalDispatchProof; publicationPolicy?: HistoricalDispatchPublicationPolicy; recordReviewEvidence?: "historical_shipstation_closed_order_custody_v1" },
   ): Promise<CanonicalClaimDispatchReceipt> {
     const clockValue = this.clock();
     if (!(clockValue instanceof Date) || Number.isNaN(clockValue.getTime())) {
@@ -149,8 +149,10 @@ export class PostgresCanonicalClaimDispatchRepository implements CanonicalClaimD
         await assertNoOpenPickCorrectionPg(client, command.orderItemId);
         const evidence = await loadEvidence(client, command, source, this.inventoryWriter);
         const plan = planCanonicalClaimDispatch(command, evidence);
+        let reviewedEvidence: unknown;
         if (review) {
-          const actual = reviewHash(plan, await review.proof(client, plan, true), review.publicationPolicy);
+          reviewedEvidence = await review.proof(client, plan, true);
+          const actual = reviewHash(plan, reviewedEvidence, review.publicationPolicy);
           if (!/^[a-f0-9]{64}$/.test(review.expectedHash) || actual !== review.expectedHash) {
             fail("CLAIM_DISPATCH_REVIEW_CHANGED", "Reviewed historical source or exact planned custody changed; preview again.");
           }
@@ -173,6 +175,27 @@ export class PostgresCanonicalClaimDispatchRepository implements CanonicalClaimD
           plan, occurredAt: occurredAt.toISOString(),
         });
         await persistJournal(client, receipt, mutation.inventoryTransactionId, evidence.claim.status);
+        if (review?.recordReviewEvidence) {
+          const closure=(reviewedEvidence as {wmsProof?:{shipStationClosedOrder?:{
+            policy?:string;authority?:string;scope?:{header_id?:number;source_id?:number;order_id?:number};
+            provider?:{status?:string;shipmentCount?:number}
+          }}}|undefined)?.wmsProof?.shipStationClosedOrder;
+          if (review.recordReviewEvidence !== "historical_shipstation_closed_order_custody_v1" ||
+            review.publicationPolicy !== "prove_no_exposure_change" || command.physicalShipmentId !== null ||
+            command.physicalShipmentItemId !== null || closure?.policy!==review.recordReviewEvidence ||
+            closure.authority!=="provider_order_closed_not_carrier_possession" || closure.scope?.header_id!==command.outboundShipmentId ||
+            closure.scope?.order_id!==command.orderId || closure.scope?.source_id!==command.sourceShipmentItemId ||
+            closure.provider?.status!=="shipped" || closure.provider.shipmentCount!==0) {
+            fail("CLAIM_DISPATCH_REVIEW_EVIDENCE_INVALID", "Provider closure review evidence requires a neutral, nonphysical reviewed dispatch");
+          }
+          const event={policy:review.recordReviewEvidence,reviewHash:review.expectedHash,commandHash:receipt.commandHash,
+            sourceShipmentItemId:command.sourceShipmentItemId,inventoryTransactionId:mutation.inventoryTransactionId,
+            authority:"provider_order_closed_not_carrier_possession",proof:reviewedEvidence};
+          await client.query(`INSERT INTO inventory.availability_claim_events
+            (claim_id,event_type,from_status,to_status,evidence_payload,evidence_hash,actor,reason,occurred_at)
+            VALUES ($1,'historical_shipstation_order_closed',$2,$2,$3::jsonb,$4,$5,$6,$7)`,
+            [command.claimId,evidence.claim.status,JSON.stringify(event),digest(event),command.actor,command.reason,receipt.occurredAt]);
+        }
         if (verifyPublicationUnchanged) await verifyPublicationUnchanged();
         else await this.beforeCommit({ client, receipt: structuredClone(receipt), inventoryTransactionId: mutation.inventoryTransactionId });
         await client.query("COMMIT"); began = false;
