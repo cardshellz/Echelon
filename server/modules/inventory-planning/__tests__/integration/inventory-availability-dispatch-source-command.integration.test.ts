@@ -503,6 +503,80 @@ describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owne
         SELECT 1101,'confirmed','TRACK1',repeat('f',64),'carrier_event','delivered',refunded_at+interval '2 days',refunded_at+interval '2 days',refunded_at+interval '3 days' FROM oms.oms_orders WHERE id=900;
       INSERT INTO wms.carrier_tracking_event_matches VALUES(1301,1101,1000,'matched',NOW());`);
   }
+  const closedFlags={...flags,custodyOnly:true,shipStationClosedSource:true};
+  const providerClosedObservation={provider:"shipstation",orderId:998,orderKey:"echelon-wms-shp-90",orderNumber:"#closed-fixture",
+    status:"shipped",modifiedAt:"2026-11-01T17:00:00Z",shipmentCount:0,
+    items:[{sourceId:101,sku:"FIXTURE-105",quantity:5}]} as const;
+  const readClosedOrder=async(id:number)=>{expect(id).toBe(998);return structuredClone({...providerClosedObservation,items:[...providerClosedObservation.items]})};
+  async function seedProviderClosed(targetPool=pool){
+    await targetPool.query(`ALTER TABLE wms.orders ADD COLUMN IF NOT EXISTS order_number text, ADD COLUMN IF NOT EXISTS combined_group_id integer;
+      ALTER TABLE wms.order_items ADD COLUMN IF NOT EXISTS sku text;
+      ALTER TABLE wms.outbound_shipments ADD COLUMN IF NOT EXISTS shipstation_order_key text,ADD COLUMN IF NOT EXISTS engine_shipment_ref text,
+        ADD COLUMN IF NOT EXISTS address_changed_after_label boolean NOT NULL DEFAULT false,
+        ADD COLUMN IF NOT EXISTS returned_at timestamp,ADD COLUMN IF NOT EXISTS lost_at timestamptz,ADD COLUMN IF NOT EXISTS shipped_at timestamp;
+      ALTER TABLE wms.shipping_provider_labels ADD COLUMN IF NOT EXISTS provider_order_id text;
+      CREATE TABLE IF NOT EXISTS wms.shipment_requests (id bigint PRIMARY KEY,wms_order_id integer,request_status text,legacy_wms_shipment_id integer);
+      DELETE FROM wms.carrier_tracking_event_matches;DELETE FROM wms.carrier_dispatch_commands;DELETE FROM wms.carrier_tracking_events;
+      DELETE FROM wms.shipping_provider_label_links;DELETE FROM wms.shipping_provider_labels;
+      DELETE FROM wms.physical_shipment_items;DELETE FROM wms.physical_shipments;
+      DELETE FROM wms.outbound_shipment_items WHERE id=102;DELETE FROM wms.outbound_shipments WHERE id=91;
+      UPDATE wms.orders SET warehouse_status='completed',order_number='#closed-fixture',combined_group_id=NULL WHERE id=70;
+      UPDATE wms.order_items SET sku='FIXTURE-105',fulfilled_quantity=0,status='completed' WHERE id=71;
+      UPDATE wms.outbound_shipments SET status='queued',shipstation_order_id=998,shipstation_order_key='echelon-wms-shp-90',
+        shipping_engine='shipstation',engine_order_ref='998',engine_shipment_ref='echelon-wms-shp-90' WHERE id=90;
+      UPDATE oms.oms_orders SET financial_status='paid' WHERE id=900;`);
+  }
+  it("previews exact provider operational closure without fabricated physical package or writes",async()=>{
+    await seedProviderClosed();
+    const before=await projectionSnapshot();
+    await expect(tool().run({...flags,custodyOnly:true})).rejects.toMatchObject({code:"WMS_DISPATCH_NOT_AUTHORIZED"});
+    const reviewed=await createHistoricalDispatchTool(pool,hook,readClosedOrder).run(closedFlags);
+    expect(reviewed).toMatchObject({status:"ready",plan:{quantity:"5",physicalOnHandDelta:"0",reservedQuantityDelta:"0",createsPick:false,createsCogs:false,
+      command:{physicalShipmentId:null,physicalShipmentItemId:null}},reviewedShipStationClosedOrder:{policy:"historical_shipstation_closed_order_custody_v1",
+      authority:"provider_order_closed_not_carrier_possession"}});
+    expect(await projectionSnapshot()).toEqual(before);
+  });
+  it.each([
+    ["missing persisted source bin","UPDATE wms.outbound_shipment_items SET from_location_id=NULL","HISTORICAL_SHIPSTATION_CLOSED_SOURCE_UNPROVEN"],
+    ["other provider order","UPDATE wms.outbound_shipments SET shipstation_order_key='different'","HISTORICAL_SHIPSTATION_CLOSED_SOURCE_UNPROVEN"],
+    ["incomplete commercial quantity","UPDATE oms.oms_order_lines SET authority_fulfillable_quantity=4","HISTORICAL_SHIPSTATION_CLOSED_COMMERCIAL_CONFLICT"],
+    ["unfulfilled commercial order","UPDATE oms.oms_orders SET fulfillment_status='partial'","HISTORICAL_SHIPSTATION_CLOSED_COMMERCIAL_CONFLICT"],
+    ["actual refund","UPDATE oms.oms_order_lines SET refunded_quantity=1","HISTORICAL_SHIPSTATION_CLOSED_COMMERCIAL_CONFLICT"],
+    ["held order","UPDATE wms.orders SET on_hold=1","WMS_DISPATCH_HELD"],
+    ["competing physical evidence","INSERT INTO wms.physical_shipments VALUES(700,'shipped','shipstation','12345','TRACK1'); INSERT INTO wms.physical_shipment_items(id,physical_shipment_id,legacy_wms_shipment_item_id,wms_order_item_id,product_variant_id,quantity_shipped) VALUES(701,700,101,71,105,5)","HISTORICAL_SHIPSTATION_CLOSED_SOURCE_UNPROVEN"],
+    ["actual return","INSERT INTO returns.customer_return_claimed_quantities VALUES(71,1)","HISTORICAL_DISPATCH_RETURN_EVIDENCE_CONFLICT"],
+  ])("provider closure fails closed for %s",async(_name,patch,code)=>{
+    await seedProviderClosed();await pool.query(patch);const before=await projectionSnapshot();
+    await expect(createHistoricalDispatchTool(pool,hook,readClosedOrder).run(closedFlags)).rejects.toMatchObject({code});
+    expect(await projectionSnapshot()).toEqual(before);
+  });
+  it.each(["wrong-sku","wrong-quantity","extra-member"])("refuses changed whole provider membership (%s)",async(mode)=>{
+    await seedProviderClosed();
+    const before=await projectionSnapshot();
+    const different=async(id:number)=>{
+      const proof=await readClosedOrder(id);
+      return {...proof,items:mode==="wrong-sku"?[{...proof.items[0],sku:"OTHER"}]:
+        mode==="wrong-quantity"?[{...proof.items[0],quantity:4}]:[...proof.items,{sourceId:102,sku:"EXTRA",quantity:1}]};
+    };
+    await expect(createHistoricalDispatchTool(pool,hook,different).run(closedFlags)).rejects.toMatchObject({code:"HISTORICAL_SHIPSTATION_CLOSED_SOURCE_UNPROVEN"});
+    expect(await projectionSnapshot()).toEqual(before);
+  });
+  it("does not allow the provider operational closure for an order that returns to current work",async()=>{
+    await seedProviderClosed();const reviewed=await createHistoricalDispatchTool(pool,hook,readClosedOrder).run(closedFlags);
+    if(!("reviewHash" in reviewed))throw Error("Expected review");
+    await pool.query("UPDATE wms.orders SET warehouse_status='ready' WHERE id=70");
+    const before=await projectionSnapshot();
+    await expect(createHistoricalDispatchTool(pool,hook,readClosedOrder).run({...closedFlags,mode:"execute",reviewHash:reviewed.reviewHash})).rejects.toMatchObject({code:"HISTORICAL_SHIPSTATION_CLOSED_SOURCE_UNPROVEN"});
+    expect(await projectionSnapshot()).toEqual(before);
+  });
+  it("review hash fences provider observation change without a write",async()=>{
+    await seedProviderClosed();
+    const ready=await createHistoricalDispatchTool(pool,hook,readClosedOrder).run(closedFlags);
+    if(!("reviewHash" in ready))throw Error("Expected review");
+    const before=await projectionSnapshot(),changed=async(id:number)=>({...await readClosedOrder(id),modifiedAt:"2026-11-02T17:00:00Z"});
+    await expect(createHistoricalDispatchTool(pool,hook,changed).run({...closedFlags,mode:"execute",reviewHash:ready.reviewHash})).rejects.toMatchObject({code:"CLAIM_DISPATCH_REVIEW_CHANGED"});
+    expect(await projectionSnapshot()).toEqual(before);
+  });
   async function fullPublicationFixture(mode: string) {
     const db = await createInventoryCutoverTestDatabase(databaseUrl, disposable, cutoverCompositionBaseSql);
     const real = db.pool;
@@ -589,6 +663,28 @@ await real.query(migration);
         await projectionTx.query("UPDATE wms.outbound_shipments SET status='shipped' WHERE id=90");
         await check();
       }finally{await projectionTx.query("ROLLBACK");projectionTx.release();}
+      if(mode==="custody-only-shipstation-closed-order"){
+        await real.query(historicalReturnEvidenceSql);
+        await seedProviderClosed(real);
+        const fullTool=createHistoricalDispatchTool(real,undefined,readClosedOrder);
+        const durable=async()=>Promise.all(["inventory.inventory_publication_outbox","inventory.publication_selection_work","oms.order_item_costs",
+          "wms.outbound_shipments","wms.outbound_shipment_items","wms.orders","wms.order_items","wms.physical_shipments","wms.carrier_dispatch_commands","oms.oms_orders","oms.oms_order_lines"].map(async table=>(await real.query(`SELECT to_jsonb(row) value FROM ${table} row ORDER BY to_jsonb(row)::text`)).rows));
+        const before=await durable(),review=await fullTool.run(closedFlags);
+        if(!("reviewHash" in review))throw Error("Expected external closure review");
+        expect(review).toMatchObject({status:"ready",plan:{quantity:"5",physicalOnHandDelta:"0",reservedQuantityDelta:"0",command:{physicalShipmentId:null,physicalShipmentItemId:null}}});
+        expect(await durable()).toEqual(before);
+        const apply=()=>fullTool.run({...closedFlags,mode:"execute",reviewHash:review.reviewHash});
+        const receipt=await apply();
+        expect(receipt).toMatchObject({plan:{quantity:"5",physicalOnHandDelta:"0",reservedQuantityDelta:"0"}});
+        expect(await durable()).toEqual(before);
+        expect(await apply()).toEqual(receipt);
+        expect((await real.query("SELECT variant_qty,reserved_qty,picked_qty FROM inventory.inventory_levels WHERE id=60")).rows).toEqual([{variant_qty:10,reserved_qty:4,picked_qty:3}]);
+        expect((await real.query("SELECT source_shipment_item_id,physical_shipment_item_id::text,quantity::text FROM inventory.availability_claim_dispatch_receipts")).rows).toEqual([{source_shipment_item_id:101,physical_shipment_item_id:null,quantity:"5"}]);
+        const events=(await real.query("SELECT evidence_payload FROM inventory.availability_claim_events WHERE event_type='historical_shipstation_order_closed'")).rows;
+        expect(events).toHaveLength(1);expect(events[0].evidence_payload).toMatchObject({reviewHash:review.reviewHash,authority:"provider_order_closed_not_carrier_possession",sourceShipmentItemId:101,
+          proof:{wmsProof:{shipStationClosedOrder:{provider:{orderId:998,status:"shipped",shipmentCount:0}}}}});
+        return;
+      }
       if (mode==="custody-only-partition-member" || mode==="custody-only-partition-member-reviewed-root") {
         await unpostedPartitionFixture(real);
         const reviewedRoot=mode==="custody-only-partition-member-reviewed-root";
@@ -779,6 +875,7 @@ await real.query(migration);
     } finally { await db.close(); }
   }
   it.each(["strict","custody-only-stale-desired","custody-only-blocked-mapping","custody-only-partial-refund"])("settles exact historical custody with no new provider work (%s)", fullPublicationFixture,60_000);
+  it("settles externally closed ShipStation order with durable authority and neutral publication",()=>fullPublicationFixture("custody-only-shipstation-closed-order"),60_000);
   it("settles post-refund cancelled source with no new provider work",()=>fullPublicationFixture("custody-only-post-refund-cancelled"),60_000);
   it("settles later-delivered unaffected post-refund source with no new provider work",()=>fullPublicationFixture("custody-only-post-refund-delivered-later"),60_000);
   it("settles sibling historical custody through the real publication fence without changing correction or carrier command",()=>fullPublicationFixture("custody-only-sibling-correction"),60_000);
@@ -1620,6 +1717,14 @@ describe("historical repair CLI admission", () => {
     expect(()=>parseFlags(["--post-refund-cancelled-source","--source-item-id=101","--actor=a","--reason=b"])).toThrow();
     expect(()=>parseFlags(["--post-refund-cancelled-source","--partition-member","--custody-only","--source-item-id=101","--actor=a","--reason=b"])).toThrow();
     expect(parseFlags(["--post-refund-cancelled-source","--custody-only","--source-item-id=101","--actor=a","--reason=b"])).toMatchObject({postRefundCancelledSource:true,custodyOnly:true});
+  });
+  it("provider closure mode requires one exact whole custody-only source",()=>{
+    const flags=["--source-item-id=101","--actor=a","--reason=b"];
+    expect(()=>parseFlags(["--shipstation-closed-source",...flags])).toThrow();
+    expect(()=>parseFlags(["--shipstation-closed-source","--custody-only"])).toThrow();
+    expect(()=>parseFlags(["--shipstation-closed-source","--custody-only","--partition-member",...flags])).toThrow();
+    expect(()=>parseFlags(["--shipstation-closed-source","--custody-only","--post-refund-cancelled-source",...flags])).toThrow();
+    expect(parseFlags(["--shipstation-closed-source","--custody-only",...flags])).toMatchObject({shipStationClosedSource:true,custodyOnly:true,sourceItemId:101});
   });
   it("admits custody-only policy only with an exact source review",()=>{
     expect(()=>parseFlags(["--custody-only"])).toThrow();

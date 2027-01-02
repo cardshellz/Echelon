@@ -1,20 +1,21 @@
 /**
  * Historical picked-custody repair. Read-only by default; execute requires one
- * explicit source, the exact reviewed hash, actor and reason. No provider IO,
+ * explicit source, the exact reviewed hash, actor and reason. Only explicit provider-closure review reads the provider; no provider writes,
  * WMS status changes, direct inventory counter writes or bulk execution.
  */
 import type { Pool } from "pg";
 import { canonicalJson } from "../shared/utils/canonical-json";
+import type { ReadReviewedShipStationClosedOrder } from "../server/modules/shipping/reviewed-shipstation-closed-order.api";
 import type { CanonicalClaimDispatchBeforeCommit } from "../server/modules/inventory-planning/inventory-availability-dispatch.port.api";
 
 function fail(code: string, message: string): never { throw Object.assign(new Error(message), { code }); }
 
 export interface Flags {
   help: boolean; mode: "dry-run" | "execute"; sourceItemId: number | null;
-  actor: string | null; reason: string | null; reviewHash: string | null; limit: number; custodyOnly?: boolean; partitionMember?: boolean; postRefundCancelledSource?: boolean;
+  actor: string | null; reason: string | null; reviewHash: string | null; limit: number; custodyOnly?: boolean; partitionMember?: boolean; postRefundCancelledSource?: boolean; shipStationClosedSource?: boolean;
 }
 export function parseFlags(argv: string[]): Flags {
-  const allowed = new Set(["--help", "--dry-run", "--execute", "--custody-only", "--partition-member", "--post-refund-cancelled-source"]);
+  const allowed = new Set(["--help", "--dry-run", "--execute", "--custody-only", "--partition-member", "--post-refund-cancelled-source", "--shipstation-closed-source"]);
   const keys = new Set<string>();
   for (const flag of argv) {
     const key = flag.split("=")[0];
@@ -32,7 +33,7 @@ export function parseFlags(argv: string[]): Flags {
   }
   const flags: Flags = { help: keys.has("--help"), mode: keys.has("--execute") ? "execute" : "dry-run",
     sourceItemId: integer("--source-item-id", 2_147_483_647), limit: integer("--limit", 200) ?? 50,
-    actor: text("--actor"), reason: text("--reason"), reviewHash: text("--review-hash"), custodyOnly: keys.has("--custody-only"), partitionMember: keys.has("--partition-member"), postRefundCancelledSource: keys.has("--post-refund-cancelled-source") };
+    actor: text("--actor"), reason: text("--reason"), reviewHash: text("--review-hash"), custodyOnly: keys.has("--custody-only"), partitionMember: keys.has("--partition-member"), postRefundCancelledSource: keys.has("--post-refund-cancelled-source"), shipStationClosedSource: keys.has("--shipstation-closed-source") };
   if (flags.mode === "execute" && (!flags.sourceItemId || !flags.actor || !flags.reason || !flags.reviewHash || !/^[a-f0-9]{64}$/.test(flags.reviewHash))) {
     fail("INVALID_ARGUMENT", "Execute requires one source-item-id, actor, reason and the exact previously reviewed hash");
   }
@@ -41,15 +42,16 @@ export function parseFlags(argv: string[]): Flags {
   if (!flags.sourceItemId && (flags.actor || flags.reason || flags.custodyOnly)) fail("INVALID_ARGUMENT", "Actor and reason require a single exact source");
   if (flags.partitionMember && (!flags.sourceItemId || !flags.custodyOnly)) fail("INVALID_ARGUMENT","Partition-member review requires one exact source and custody-only policy");
   if(flags.postRefundCancelledSource&&(!flags.sourceItemId||!flags.custodyOnly||flags.partitionMember)) fail("INVALID_ARGUMENT","Post-refund repair requires one exact whole custody-only source");
+  if(flags.shipStationClosedSource&&(!flags.sourceItemId||!flags.custodyOnly||flags.partitionMember||flags.postRefundCancelledSource)) fail("INVALID_ARGUMENT","Provider closed order repair requires one exact whole custody-only source");
   return flags;
 }
 
 /** Delay service/DB dependencies until an actual admitted task is requested. */
-export function createHistoricalDispatchTool(pool: Pick<Pool, "connect">, beforeCommit?: CanonicalClaimDispatchBeforeCommit) {
+export function createHistoricalDispatchTool(pool: Pick<Pool, "connect">, beforeCommit?: CanonicalClaimDispatchBeforeCommit, readClosedOrder?:ReadReviewedShipStationClosedOrder) {
   return {
     async run(flags: Flags) {
       const worker = await import("./repair-historical-picked-dispatch-worker");
-      return worker.createHistoricalDispatchTool(pool, beforeCommit).run(flags);
+      return worker.createHistoricalDispatchTool(pool, beforeCommit, readClosedOrder).run(flags);
     },
   };
 }
@@ -63,6 +65,7 @@ async function main(argv: string[], usageCommand: string) {
     "Optional --custody-only on both exact preview and execute binds a proof that the entire publication projection is unchanged. No new provider work.",
     "Optional --partition-member requires --custody-only and proves the entire shipped split line, then settles only the selected exact source.",
     "Optional --post-refund-cancelled-source requires --custody-only, independent exact shipped package proof and a later partial refund; it never reopens a cancelled header.",
+    "Optional --shipstation-closed-source requires --custody-only and a fresh direct read of an exact shipped provider order with no shipment rows; never claims carrier possession or changes WMS headers.",
     "Execute uses the exact reviewed source, actor, reason and hash. No bulk execution or provider replay.",
   ].join("\n")); return; }
   const { pool } = await import("../server/db");

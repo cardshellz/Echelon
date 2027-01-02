@@ -929,6 +929,77 @@
       "configuration": "verification/historical-post-refund-custody/ignore-delivery-if-late.cfg",
       "expected": "violation",
       "invariant": "NoUnprovedCustody"
+    },
+    {
+      "model": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.tla",
+      "configuration": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.tla",
+      "configuration": "verification/historical-shipstation-closed-custody/ignore-explicit.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedCustody"
+    },
+    {
+      "model": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.tla",
+      "configuration": "verification/historical-shipstation-closed-custody/ignore-provider-terminal.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedCustody"
+    },
+    {
+      "model": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.tla",
+      "configuration": "verification/historical-shipstation-closed-custody/ignore-whole-source.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedCustody"
+    },
+    {
+      "model": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.tla",
+      "configuration": "verification/historical-shipstation-closed-custody/ignore-no-physical.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedCustody"
+    },
+    {
+      "model": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.tla",
+      "configuration": "verification/historical-shipstation-closed-custody/ignore-commercial.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedCustody"
+    },
+    {
+      "model": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.tla",
+      "configuration": "verification/historical-shipstation-closed-custody/ignore-neutral.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedCustody"
+    },
+    {
+      "model": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.tla",
+      "configuration": "verification/historical-shipstation-closed-custody/ignore-stale.cfg",
+      "expected": "violation",
+      "invariant": "FreshReview"
+    },
+    {
+      "model": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.tla",
+      "configuration": "verification/historical-shipstation-closed-custody/change-owner.cfg",
+      "expected": "violation",
+      "invariant": "NoOwnerChange"
+    },
+    {
+      "model": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.tla",
+      "configuration": "verification/historical-shipstation-closed-custody/fabricate-physical.cfg",
+      "expected": "violation",
+      "invariant": "NoFabricatedPhysical"
+    },
+    {
+      "model": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.tla",
+      "configuration": "verification/historical-shipstation-closed-custody/omit-authority.cfg",
+      "expected": "violation",
+      "invariant": "DurableAuthority"
+    },
+    {
+      "model": "verification/historical-shipstation-closed-custody/HistoricalShipStationClosedCustody.tla",
+      "configuration": "verification/historical-shipstation-closed-custody/duplicate-receipt.cfg",
+      "expected": "violation",
+      "invariant": "OneReceipt"
     }
   ]
 }

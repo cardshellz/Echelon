@@ -10,6 +10,7 @@ import { canonicalClaimDispatchSourceRequestSchema, assertCommittedPartitionSibl
 import type { Flags } from "./repair-historical-picked-dispatch-cli";
 import { readHistoricalUnaffectedLineReturnProof } from "../server/modules/returns/historical-unrefunded-line.api";
 import { readHistoricalSiblingRefundAttribution } from "../server/modules/oms/historical-refund-attribution.api";
+import { createReviewedShipStationClosedOrderReader, type ReadReviewedShipStationClosedOrder } from "../server/modules/shipping/reviewed-shipstation-closed-order.api";
 
 function fail(code: string, message: string): never { throw Object.assign(new Error(message), { code }); }
 function requireFact(condition: boolean, code: string, message: string): asserts condition {
@@ -39,6 +40,41 @@ export function createHistoricalDispatchProof(owner: WmsCanonicalClaimDispatchSo
     requireFact(partitionMember || plan.pickedTargetQtyBefore === command.quantity,
       "HISTORICAL_DISPATCH_PARTIAL_PICKED_SCOPE", "One reviewed source must exhaust the exact remaining picked owner");
     const wmsProof = await owner.historicalProof(client, command, locked);
+    if ("shipStationClosedOrder" in wmsProof) {
+      requireFact(custodyOnly&&!partitionMember&&command.physicalShipmentId===null&&command.physicalShipmentItemId===null,
+        "HISTORICAL_SHIPSTATION_CLOSED_SOURCE_UNPROVEN","Provider operational closure requires exact custody-only settlement without physical identities");
+      const commercial=(await client.query(`SELECT line.id::text AS line_id,orders.id::text AS oms_order_id,orders.status,orders.financial_status,
+          orders.fulfillment_status AS order_fulfillment_status,line.fulfillment_status AS line_fulfillment_status,
+          line.authority_fulfillable_quantity,line.cancelled_quantity,line.refunded_quantity,orders.cancelled_at,orders.refunded_at,
+          item.quantity,item.picked_quantity,item.fulfilled_quantity
+        FROM wms.order_items item JOIN wms.orders warehouse_order ON warehouse_order.id=item.order_id
+        JOIN oms.oms_order_lines line ON line.id=item.oms_order_line_id JOIN oms.oms_orders orders ON orders.id=line.order_id
+        WHERE item.id=$1 AND item.order_id=$2 AND line.product_variant_id=$3
+          AND (warehouse_order.oms_fulfillment_order_id=orders.id::text OR
+            (warehouse_order.oms_fulfillment_order_id IS NULL AND warehouse_order.source='shopify' AND warehouse_order.source_table_id=orders.id::text))
+        ${locked?"FOR SHARE OF orders,line":""}`,[command.orderItemId,command.orderId,command.productVariantId])).rows;
+      const c=commercial[0];
+      requireFact(commercial.length===1&&c.order_fulfillment_status==="fulfilled"&&c.line_fulfillment_status==="fulfilled"
+        &&c.financial_status==="paid"&&!["cancelled","refunded"].includes(c.status)&&!c.cancelled_at&&!c.refunded_at
+        &&c.cancelled_quantity===0&&c.refunded_quantity===0&&c.quantity===Number(command.quantity)
+        &&c.authority_fulfillable_quantity===c.quantity&&c.picked_quantity===c.quantity&&c.fulfilled_quantity===0,
+        "HISTORICAL_SHIPSTATION_CLOSED_COMMERCIAL_CONFLICT","Paid, complete OMS and exact legacy picked line must agree; no refund, cancellation or prior projection");
+      const returned=await readHistoricalUnaffectedLineReturnProof(client,{wmsOrderId:command.orderId,wmsOrderItemId:command.orderItemId,
+        omsOrderId:c.oms_order_id,omsOrderLineId:c.line_id});
+      const conflict=(await client.query(`SELECT
+        EXISTS(SELECT 1 FROM inventory.inventory_transactions txn WHERE txn.transaction_type='ship'
+          AND (txn.order_item_id=$1 OR txn.shipment_item_id=$2
+          OR (txn.shipment_id=$3 AND txn.order_item_id IS NULL AND txn.shipment_item_id IS NULL)
+          OR (txn.order_id=$4 AND txn.product_variant_id=$5 AND txn.order_item_id IS NULL AND txn.shipment_item_id IS NULL))) AS prior_ship,
+        EXISTS(SELECT 1 FROM inventory.availability_claim_dispatch_receipts d WHERE d.order_item_id=$1 OR d.source_shipment_item_id=$2) AS receipt,
+        EXISTS(SELECT 1 FROM inventory.operational_shipment_dispatch_receipts d WHERE d.source_shipment_item_id=$2) AS operational,
+        EXISTS(SELECT 1 FROM wms.physical_shipment_items p WHERE p.wms_order_item_id=$1) AS physical`,
+        [command.orderItemId,command.sourceShipmentItemId,command.outboundShipmentId,command.orderId,command.productVariantId])).rows[0];
+      requireFact(conflict&&!conflict.prior_ship&&!conflict.receipt&&!conflict.operational&&!conflict.physical,
+        "HISTORICAL_SHIPSTATION_CLOSED_PRIOR_POSTING","Existing shipment posting or physical evidence requires the appropriate owner path");
+      const costs=await inventory.loadDispatchCosts({client,costIds:plan.resources.flatMap(resource=>resource.lots.flatMap(lot=>lot.picks.map(pick=>pick.orderItemCostId)))});
+      return {wmsProof,commercial:c,returned,conflict,costs};
+    }
     requireFact(!partitionMember || (custodyOnly && wmsProof.partition!==null && "partitionMemberPolicy" in wmsProof),
       "HISTORICAL_DISPATCH_SPLIT_SOURCE_UNPROVEN","Explicit custody-only partition evidence is required");
     const commercial = (await client.query(`SELECT line.id::text AS line_id, orders.id::text AS oms_order_id,
@@ -201,7 +237,8 @@ export function createHistoricalDispatchProof(owner: WmsCanonicalClaimDispatchSo
 }
 
 export function createHistoricalDispatchTool(pool: Pick<Pool, "connect">,
-  beforeCommit: CanonicalClaimDispatchBeforeCommit = publishReviewedHistoricalDispatchInsideTransaction) {
+  beforeCommit: CanonicalClaimDispatchBeforeCommit = publishReviewedHistoricalDispatchInsideTransaction,
+  readClosedOrder?: ReadReviewedShipStationClosedOrder) {
   return {
     async run(flags: Flags) {
       if(flags.postRefundCancelledSource&&(!flags.custodyOnly||!flags.sourceItemId||flags.partitionMember)) fail("INVALID_ARGUMENT","Post-refund repair requires one exact whole custody-only source");
@@ -211,7 +248,25 @@ export function createHistoricalDispatchTool(pool: Pick<Pool, "connect">,
         return readDiscovery(pool, flags.limit);
       }
       if(flags.partitionMember&&!flags.custodyOnly) fail("INVALID_ARGUMENT","Partition-member repair requires custody-only policy");
-      const owner = new WmsCanonicalClaimDispatchSourceOwner(true, flags.custodyOnly === true, flags.partitionMember===true, flags.postRefundCancelledSource===true);
+      let closedOrder;
+      if(flags.shipStationClosedSource){
+        requireFact(flags.custodyOnly&&!flags.partitionMember&&!flags.postRefundCancelledSource&&!!flags.sourceItemId,
+          "INVALID_ARGUMENT","Reviewed provider operational closure requires one exact whole custody-only source");
+        const c=await pool.connect();
+        let providerId:number;
+        try{
+          await c.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+          await c.query("SET LOCAL statement_timeout='5s';SET LOCAL lock_timeout='500ms'");
+          const r=await c.query(`SELECT h.shipstation_order_id FROM wms.outbound_shipment_items s JOIN wms.outbound_shipments h ON h.id=s.shipment_id
+            JOIN wms.orders w ON w.id=h.order_id WHERE s.id=$1 AND h.status='queued' AND w.warehouse_status='completed'
+            AND h.shipping_engine='shipstation' AND h.shipstation_order_id>0 AND NOT h.held AND NOT h.requires_review`,[flags.sourceItemId]);
+          requireFact(r.rows.length===1,"HISTORICAL_SHIPSTATION_CLOSED_SOURCE_UNPROVEN","No exact completed legacy provider source");
+          providerId=Number(r.rows[0].shipstation_order_id);
+          await c.query("ROLLBACK");
+        }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e}finally{c.release()}
+        closedOrder=await (readClosedOrder??createReviewedShipStationClosedOrderReader())(providerId);
+      }
+      const owner = new WmsCanonicalClaimDispatchSourceOwner(true, flags.custodyOnly === true, flags.partitionMember===true, flags.postRefundCancelledSource===true,closedOrder);
       const resolver = new PostgresCanonicalClaimDispatchSourceCommandResolver(owner);
       const inventory = new PostgresCanonicalClaimInventoryRepository();
       const repository = new PostgresCanonicalClaimDispatchRepository(pool, owner, inventory, beforeCommit, () => new Date());
@@ -220,10 +275,12 @@ export function createHistoricalDispatchTool(pool: Pick<Pool, "connect">,
       let reviewedSiblingWait: unknown;
       let reviewedPartitionMember: unknown;
       let reviewedPostRefundCancelledSource: unknown;
+      let reviewedShipStationClosedOrder: unknown;
       const proof: ReviewedCanonicalDispatchProof = async (client, plan, locked) => {
         const result = await reviewProof(client, plan, locked);
         if (!locked && result && typeof result === "object" && "wmsProof" in result) {
           const wms = result.wmsProof;
+          if(wms&&typeof wms==="object"&&"shipStationClosedOrder" in wms) reviewedShipStationClosedOrder=wms.shipStationClosedOrder;
           if(wms&&typeof wms==="object"&&"postRefundCancelledSource" in wms)
             reviewedPostRefundCancelledSource=wms.postRefundCancelledSource;
           if (wms && typeof wms === "object" && "siblingCorrectionEvidence" in wms)
@@ -236,7 +293,7 @@ export function createHistoricalDispatchTool(pool: Pick<Pool, "connect">,
       if (flags.mode === "dry-run") {
         const preview = await repository.previewPrepared(async (client) =>
           resolver.preview(client, await readSourceRequest(client, flags)), proof, publicationPolicy);
-        return { ...preview, ...(reviewedSiblingWait ? { reviewedSiblingCorrectionWait: reviewedSiblingWait } : {}), ...(reviewedPartitionMember ? {reviewedPartitionMember} : {}), ...(reviewedPostRefundCancelledSource ? {reviewedPostRefundCancelledSource} : {}), publicationEffect: flags.custodyOnly ? {
+        return { ...preview, ...(reviewedSiblingWait ? { reviewedSiblingCorrectionWait: reviewedSiblingWait } : {}), ...(reviewedPartitionMember ? {reviewedPartitionMember} : {}), ...(reviewedPostRefundCancelledSource ? {reviewedPostRefundCancelledSource} : {}), ...(reviewedShipStationClosedOrder ? {reviewedShipStationClosedOrder} : {}), publicationEffect: flags.custodyOnly ? {
           mode: "prove_no_exposure_change_on_apply",
           physicalOnHandDelta: "0", reservedQuantityDelta: "0",
           synchronousProviderCall: false, mayEnqueueProviderWork: false,
@@ -250,7 +307,7 @@ export function createHistoricalDispatchTool(pool: Pick<Pool, "connect">,
       }
       if (!flags.reviewHash || !/^[a-f0-9]{64}$/.test(flags.reviewHash)) fail("INVALID_ARGUMENT", "A reviewed hash is required");
       return repository.dispatchPrepared(async (client) => resolver.resolve(client, await readSourceRequest(client, flags)),
-        { expectedHash: flags.reviewHash, proof, publicationPolicy });
+        { expectedHash: flags.reviewHash, proof, publicationPolicy, ...(flags.shipStationClosedSource?{recordReviewEvidence:"historical_shipstation_closed_order_custody_v1" as const}:{}) });
     },
   };
 }
