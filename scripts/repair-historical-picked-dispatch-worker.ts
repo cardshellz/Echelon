@@ -250,7 +250,7 @@ export function createHistoricalDispatchTool(pool: Pick<Pool, "connect">,
       if(flags.partitionMember&&!flags.custodyOnly) fail("INVALID_ARGUMENT","Partition-member repair requires custody-only policy");
       let closedOrder;
       if(flags.shipStationClosedSource){
-        requireFact(flags.custodyOnly&&!flags.partitionMember&&!flags.postRefundCancelledSource&&!!flags.sourceItemId,
+        requireFact(flags.custodyOnly===true&&!flags.partitionMember&&!flags.postRefundCancelledSource&&!!flags.sourceItemId,
           "INVALID_ARGUMENT","Reviewed provider operational closure requires one exact whole custody-only source");
         const c=await pool.connect();
         let providerId:number;
