@@ -645,6 +645,22 @@
             }
           ],
           "remainingProof": "If the optional fixed feeder mapping is actually configured, verify a real same-warehouse reserve/pick pair and its guarded movement receipt. Existing rule-based case-break and reserve-to-pick executions do not require a fixed mapping; pallet-drop and interwarehouse transfers have separate workflow evidence."
+        },
+        {
+          "invariant": "A shipment-declared missing pick remains visible until resolved: each open correction belongs to exactly one supervisor queue for picker action, inventory review, or cancelled-order custody. Shipping is not blocked or replayed; source reservation quantities and current unpicked demand remain distinct, and failed retries do not hide old work.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/canonical-pick-case-break.integration.test.ts",
+              "caseName": "shows every unresolved missed pick in exactly one supervisor queue without holding or replaying shipments"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/inventory-planning/__tests__/integration/canonical-pick-case-break.integration.test.ts",
+              "caseName": "exposes exact correction source quantities and blockers without changing inventory"
+            }
+          ],
+          "remainingProof": "Verify natural deployed missed-pick declaration and handoff to picker or inventory supervisor; show exact count and source evidence without a new provider action or stock mutation."
         }
       ]
     },
