@@ -451,11 +451,11 @@ describe("CT-1 Control Tower Safeguards & Residual Closure", () => {
 
       // Initial phase delay for 60s interval is 30s
       await vi.advanceTimersByTimeAsync(30_000);
-      expect(runMock).toHaveBeenCalledTimes(1);
+      expect(runMock.mock.calls.filter(([id]) => id === 736207)).toHaveLength(1);
 
       // Next interval fires at +60s while first run is still inFlight -> skipped!
       await vi.advanceTimersByTimeAsync(60_000);
-      expect(runMock).toHaveBeenCalledTimes(1);
+      expect(runMock.mock.calls.filter(([id]) => id === 736207)).toHaveLength(1);
       expect(warn).toHaveBeenCalledWith(
         expect.stringContaining("skipping overlapping tick"),
       );
@@ -464,7 +464,7 @@ describe("CT-1 Control Tower Safeguards & Residual Closure", () => {
       resolveFirstRun();
       await Promise.resolve();
       await vi.advanceTimersByTimeAsync(60_000);
-      expect(runMock).toHaveBeenCalledTimes(2);
+      expect(runMock.mock.calls.filter(([id]) => id === 736207)).toHaveLength(2);
 
       handleA.stop();
     });

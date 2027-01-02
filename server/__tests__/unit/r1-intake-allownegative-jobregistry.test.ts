@@ -232,11 +232,17 @@ describe("Batch R-1 — P3.1 Cancel/Refund Adapter Wiring, P0.8 3PL Shortfall Cl
         }),
       });
 
-      expect(EXTERNAL_RUNTIME_JOBS.length).toBe(44);
-      expect(snapshot.length).toBe(51);
+      expect(EXTERNAL_RUNTIME_JOBS.length).toBe(45);
+      expect(snapshot.length).toBe(52);
 
       const uniqueLocks = new Set(snapshot.map((j) => j.advisoryLockId));
       expect(uniqueLocks.size).toBe(snapshot.length);
+
+      const towerSnapshot = EXTERNAL_RUNTIME_JOBS.find((job) => job.name === "operations.control_tower_flow_snapshot");
+      const towerProjector = EXTERNAL_RUNTIME_JOBS.find((job) => job.name === "operations.control_tower_projector");
+      expect(towerSnapshot).toMatchObject({ advisoryLockId: 736208, cadenceMs: 60_000, initialDelayMs: 45_000, writableStates: ["operations.control_tower_flow_snapshots"] });
+      expect(towerProjector?.advisoryLockId).toBe(736207);
+      expect(towerProjector?.writableStates).not.toContain("operations.control_tower_flow_snapshots");
 
       const flowRecon = snapshot.find((j) => j.name === "oms.flow_reconciliation");
       expect(flowRecon?.advisoryLockId).toBe(918405);

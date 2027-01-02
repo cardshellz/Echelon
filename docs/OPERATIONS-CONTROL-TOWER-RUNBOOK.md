@@ -23,15 +23,21 @@ the design before the legacy live endpoint can be removed.
 
 ## Runtime Behavior
 
-The web process starts a dyno-safe projector ten seconds after boot and repeats
-every 60 seconds. A scheduler-level PostgreSQL advisory lock permits one active
-projector across dynos. Each source also has its own transaction-scoped lock.
+The web process phases the default work-item projector 30 seconds after boot and
+repeats every 60 seconds under advisory lock 736207. Each source also has its own
+transaction-scoped lock. The System Health Flow Waterfall snapshot has a distinct
+due-check lane (lock 736208) phased 45 seconds after boot, checking once a minute.
+The snapshot owner refreshes only when due (default five minutes). A slow or
+failed work-item scan cannot stop the snapshot from checking for fresh evidence;
+the two lanes retain independent overlap guards. This is a dashboard flag, not
+a named assignment, and stale snapshots must remain labeled stale.
 
 Environment controls:
 
-- `CONTROL_TOWER_PROJECTOR_DISABLED=true` disables automatic projection.
+- `CONTROL_TOWER_PROJECTOR_DISABLED=true` disables both automatic lanes.
 - `CONTROL_TOWER_PROJECTOR_INTERVAL_MS` changes the interval. Valid range is
   30,000 through 3,600,000 milliseconds.
+- `CONTROL_TOWER_FLOW_REFRESH_INTERVAL_MS` changes the snapshot refresh interval (default five minutes).
 - `CONTROL_TOWER_SOURCE_STALE_MINUTES` controls the UI freshness threshold.
   Valid range is 5 through 1,440 minutes; default is 20.
 - `DISABLE_SCHEDULERS=true` disables the projector with the other schedulers.

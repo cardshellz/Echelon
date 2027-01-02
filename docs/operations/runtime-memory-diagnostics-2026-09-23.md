@@ -97,6 +97,7 @@ Known shipping-related IDs from `fulfillment-sweeper.scheduler.ts` are:
 | `scheduler.lock_8486` | Inbound receipt recovery |
 | `scheduler.lock_8487` | ShipStation label recovery |
 | `scheduler.lock_736207` | Operations Control Tower projection |
+| `scheduler.lock_736208` | Operations Control Tower Flow Waterfall snapshot |
 
 Other lock domains use that same shared runner without domain-behavior changes.
 This is not a complete trace of every async callback in the application. HTTP
