@@ -63,7 +63,8 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
     private readonly allowHistoricalPartitionMember = false,
     private readonly allowHistoricalPostRefundCancelledSource = false,
     private readonly reviewedShipStationClosedOrder?: ReviewedShipStationClosedOrder,
-    private readonly reviewedShipStationConfirmedSource?: ReviewedShipStationConfirmedSource) {}
+    private readonly reviewedShipStationConfirmedSource?: ReviewedShipStationConfirmedSource,
+    private readonly allowConfirmedCancelledProjection = false) {}
 
   async historicalProof(client: Parameters<CanonicalClaimDispatchSourceOwner["lockDispatchSource"]>[0]["client"],
     command: import("@shared/types/inventory-availability-dispatch").CanonicalClaimDispatchCommand, locked: boolean) {
@@ -88,7 +89,7 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
     if (this.reviewedShipStationConfirmedSource) {
       requireFact(!this.allowHistoricalPartitionMember && !this.allowHistoricalPostRefundCancelledSource && !this.reviewedShipStationClosedOrder,
         "HISTORICAL_CONFIRMED_PROVIDER_SOURCE_UNPROVEN", "Physical provider review must be an explicit whole source");
-      const shipStationConfirmedSource=await readHistoricalConfirmedProviderSource(client,ids,this.reviewedShipStationConfirmedSource,locked);
+      const shipStationConfirmedSource=await readHistoricalConfirmedProviderSource(client,ids,this.reviewedShipStationConfirmedSource,locked,this.allowConfirmedCancelledProjection);
       const proof=await assertWholeCarrierConfirmedPhysicalSource(client,ids,locked,true,false,undefined,shipStationConfirmedSource.carrier);
       const shipmentReview=await assertHistoricalShipmentReviewMapping(client,ids.sourceShipmentItemId,ids.physicalShipmentItemId);
       return {...proof,partition:null,shipmentReview,shipStationConfirmedSource};
@@ -172,17 +173,25 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
     requireFact(header.id === command.outboundShipmentId && header.order_id === command.orderId,
       "WMS_DISPATCH_IDENTITY_MISMATCH", "Source shipment belongs to another order");
     await assertShipmentNotRetiredPg(client, command.outboundShipmentId, command.sourceShipmentItemId);
-    requireFact(!header.held, "WMS_DISPATCH_HELD", "The source shipment is held");
+    // Only the explicit historical cancelled-projection policy can preserve an
+    // old pre-label hold. The exact owner proof below establishes chronology,
+    // order/line authority and later physical custody without releasing the hold.
+    requireFact(!header.held || (this.reviewedHistorical&&this.allowConfirmedCancelledProjection&&
+      !!this.reviewedShipStationConfirmedSource&&header.status==="cancelled"),
+      "WMS_DISPATCH_HELD", "The source shipment is held");
     const postRefundCancelled=this.reviewedHistorical&&this.allowHistoricalPostRefundCancelledSource&&
       !this.allowHistoricalPartitionMember&&header.status==="cancelled"&&header.cancelled&&!header.requires_review;
     requireFact(!this.allowHistoricalPostRefundCancelledSource||postRefundCancelled,"WMS_DISPATCH_NOT_AUTHORIZED",
       "Explicit post-refund repair requires the cancelled historical source");
     const providerClosed=this.reviewedHistorical&&this.reviewedShipStationClosedOrder!==undefined&&!this.allowHistoricalPartitionMember&&!this.allowHistoricalPostRefundCancelledSource&&header.status==="queued"&&!header.cancelled&&!header.requires_review;
     requireFact(!this.reviewedShipStationClosedOrder||providerClosed,"HISTORICAL_SHIPSTATION_CLOSED_SOURCE_UNPROVEN","Provider closure requires the sole queued legacy header");
+    const confirmedCancelled=this.reviewedHistorical&&this.allowConfirmedCancelledProjection&&!!this.reviewedShipStationConfirmedSource&&
+      header.status==="cancelled"&&header.cancelled&&!header.requires_review;
     requireFact(!this.reviewedShipStationConfirmedSource||(this.reviewedHistorical&&!this.allowHistoricalPartitionMember&&
-      !this.allowHistoricalPostRefundCancelledSource&&!this.reviewedShipStationClosedOrder&&header.status==="shipped"),
-      "HISTORICAL_CONFIRMED_PROVIDER_SOURCE_UNPROVEN", "Confirmed provider review requires a shipped historical physical source");
-    requireFact((providerClosed||postRefundCancelled||(header.status === "shipped" && !header.cancelled && (!header.requires_review || this.reviewedHistorical))) && !header.voided
+      !this.allowHistoricalPostRefundCancelledSource&&!this.reviewedShipStationClosedOrder&&
+      (this.allowConfirmedCancelledProjection?confirmedCancelled:header.status==="shipped")),
+      "HISTORICAL_CONFIRMED_PROVIDER_SOURCE_UNPROVEN", "Confirmed provider review requires exact historical physical source state");
+    requireFact((providerClosed||postRefundCancelled||confirmedCancelled||(header.status === "shipped" && !header.cancelled && (!header.requires_review || this.reviewedHistorical))) && !header.voided
       && header.shipment_purpose === "customer_fulfillment" && header.replaces_shipment_id === null,
     "WMS_DISPATCH_NOT_AUTHORIZED", "Dispatch requires an unheld, shipped customer source without cancellation, replacement or review");
 
@@ -289,7 +298,7 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
         const ids={sourceShipmentItemId: source.id, orderItemId: item.id, productVariantId: command.productVariantId,
           physicalShipmentItemId: identity.id, physicalShipmentId: identity.physical_shipment_id, quantity: source.qty};
         const postRefundProof=postRefundCancelled?await readHistoricalPostRefundSource(client,ids,locked):undefined;
-        const confirmedProof=this.reviewedShipStationConfirmedSource?await readHistoricalConfirmedProviderSource(client,ids,this.reviewedShipStationConfirmedSource,locked):undefined;
+        const confirmedProof=this.reviewedShipStationConfirmedSource?await readHistoricalConfirmedProviderSource(client,ids,this.reviewedShipStationConfirmedSource,locked,this.allowConfirmedCancelledProjection):undefined;
         await assertWholeCarrierConfirmedPhysicalSource(client,ids,locked,this.reviewedHistorical,
           postRefundCancelled||confirmedProof?false:this.allowHistoricalSiblingWait,postRefundProof?.carrier,confirmedProof?.carrier);
       }
@@ -363,7 +372,7 @@ export async function assertWholeCarrierConfirmedPhysicalSource(
   confirmedProviderCarrier?:ReviewedConfirmedProviderCarrier,
 ) {
   requireFact(!confirmedProviderCarrier||(historical&&!allowHistoricalSiblingWait&&!postRefundCarrier&&
-    ["CARRIER_DISPATCH_PROVIDER_LOOKUP_FAILED","CARRIER_DISPATCH_APPLICATION_FAILED"].includes(confirmedProviderCarrier.last_error_code)),
+    ["CARRIER_DISPATCH_PROVIDER_LOOKUP_FAILED","CARRIER_DISPATCH_APPLICATION_FAILED","CARRIER_DISPATCH_PACKAGE_NOT_RESOLVED"].includes(confirmedProviderCarrier.last_error_code)),
     "WMS_DISPATCH_NOT_AUTHORIZED", "Explicit confirmed provider source proof cannot change normal carrier authority");
   requireFact(!postRefundCarrier||(historical&&!allowHistoricalSiblingWait),"WMS_DISPATCH_NOT_AUTHORIZED",
     "The unresolved-package exception is only for explicitly reviewed post-refund history");

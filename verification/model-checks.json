@@ -1071,6 +1071,12 @@
       "configuration": "verification/historical-confirmed-provider-custody/duplicate-receipt.cfg",
       "expected": "violation",
       "invariant": "OneReceipt"
+    },
+    {
+      "model": "verification/historical-confirmed-provider-custody/HistoricalConfirmedProviderCustody.tla",
+      "configuration": "verification/historical-confirmed-provider-custody/ignore-historical-projection.cfg",
+      "expected": "violation",
+      "invariant": "NoUnprovedCustody"
     }
   ]
 }

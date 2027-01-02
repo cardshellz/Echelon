@@ -1,7 +1,7 @@
 ---------------- MODULE HistoricalConfirmedProviderCustody ----------------
 EXTENDS Naturals, FiniteSets, Sequences
 CONSTANT Fault
-Required == {"explicit","closed-scope","nonvoid-package","whole-source","matched-carrier","complete-line","neutral"}
+Required == {"explicit","closed-scope","nonvoid-package","historical-projection","whole-source","matched-carrier","complete-line","neutral"}
 VARIABLES evidence,revision,reviewed,reviewEvidence,reviewRevision,settled,
           receipts,picked,consumed,validAtApply,freshAtApply,historyChanged,authorityRecorded
 vars == <<evidence,revision,reviewed,reviewEvidence,reviewRevision,settled,receipts,

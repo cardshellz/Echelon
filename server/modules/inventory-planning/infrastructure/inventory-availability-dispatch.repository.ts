@@ -206,7 +206,7 @@ export class PostgresCanonicalClaimDispatchRepository implements CanonicalClaimD
               confirmed.scope?.physical_item_id!==command.physicalShipmentItemId||confirmed.provider?.order?.status!=="shipped"||
               confirmed.provider.sourceId!==command.sourceShipmentItemId||!confirmed.carrier?.command_id||!confirmed.carrier.event_hash||
               !/^[a-f0-9]{64}$/.test(confirmed.carrier.event_hash)||
-              !["CARRIER_DISPATCH_PROVIDER_LOOKUP_FAILED","CARRIER_DISPATCH_APPLICATION_FAILED"].includes(confirmed.carrier.last_error_code||"")){
+              !["CARRIER_DISPATCH_PROVIDER_LOOKUP_FAILED","CARRIER_DISPATCH_APPLICATION_FAILED","CARRIER_DISPATCH_PACKAGE_NOT_RESOLVED"].includes(confirmed.carrier.last_error_code||"")){
               fail("CLAIM_DISPATCH_REVIEW_EVIDENCE_INVALID", "Exact provider and carrier review evidence requires a neutral physical source dispatch");
             }
             eventType="historical_shipstation_confirmed_source";authority="provider_closed_and_matched_carrier_possession";

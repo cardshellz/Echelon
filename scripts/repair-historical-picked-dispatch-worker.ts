@@ -98,7 +98,7 @@ export function createHistoricalDispatchProof(owner: WmsCanonicalClaimDispatchSo
     requireFact(!!commercial && (!confirmedSource || (custodyOnly && !partitionMember && !wmsProof.partition &&
         commercial.financial_status==="paid" && !commercial.refunded_at))
       && (commercial.order_fulfillment_status === "fulfilled" ||
-        (confirmedSource && commercial.order_fulfillment_status === "partial"))
+        (confirmedSource && !wmsProof.shipStationConfirmedSource.cancelledProjection && commercial.order_fulfillment_status === "partial"))
       && commercial.line_fulfillment_status === "fulfilled" && !["cancelled","refunded"].includes(commercial.status)
       && !["refunded","voided"].includes(commercial.financial_status) && !commercial.cancelled_at
       && ((!commercial.refunded_at && commercial.financial_status !== "partially_refunded") ||
@@ -249,7 +249,7 @@ export function createHistoricalDispatchTool(pool: Pick<Pool, "connect">,
   readClosedOrder?: ReadReviewedShipStationClosedOrder, readConfirmedSource?: ReadReviewedShipStationConfirmedSource) {
   return {
     async run(flags: Flags) {
-      if(flags.shipStationConfirmedSource&&(!flags.custodyOnly||!flags.sourceItemId||flags.partitionMember||flags.postRefundCancelledSource||flags.shipStationClosedSource))
+      if((flags.shipStationConfirmedSource||flags.shipStationConfirmedCancelledSource)&&(!flags.custodyOnly||!flags.sourceItemId||flags.partitionMember||flags.postRefundCancelledSource||flags.shipStationClosedSource||(flags.shipStationConfirmedSource&&flags.shipStationConfirmedCancelledSource)))
         fail("INVALID_ARGUMENT","Confirmed provider source requires one exact whole physical custody-only source");
       if(flags.postRefundCancelledSource&&(!flags.custodyOnly||!flags.sourceItemId||flags.partitionMember)) fail("INVALID_ARGUMENT","Post-refund repair requires one exact whole custody-only source");
       if(flags.partitionMember&&(!flags.custodyOnly||!flags.sourceItemId)) fail("INVALID_ARGUMENT","Partition-member repair requires one exact custody-only source");
@@ -277,7 +277,7 @@ export function createHistoricalDispatchTool(pool: Pick<Pool, "connect">,
         closedOrder=await (readClosedOrder??createReviewedShipStationClosedOrderReader())(providerId);
       }
       let confirmedSource;
-      if(flags.shipStationConfirmedSource){
+      if(flags.shipStationConfirmedSource||flags.shipStationConfirmedCancelledSource){
         requireFact(flags.custodyOnly===true&&!flags.partitionMember&&!flags.postRefundCancelledSource&&!flags.shipStationClosedSource&&!!flags.sourceItemId,
           "INVALID_ARGUMENT","Reviewed confirmed provider source requires one exact whole physical custody-only source");
         const c=await pool.connect();
@@ -285,14 +285,14 @@ export function createHistoricalDispatchTool(pool: Pick<Pool, "connect">,
         try{
           await c.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
           await c.query("SET LOCAL statement_timeout='5s';SET LOCAL lock_timeout='500ms'");
-          scope=await readHistoricalConfirmedProviderScope(c,flags.sourceItemId,false);
+          scope=await readHistoricalConfirmedProviderScope(c,flags.sourceItemId,false,flags.shipStationConfirmedCancelledSource===true);
           await c.query("ROLLBACK");
         }catch(e){await c.query("ROLLBACK").catch(()=>{});throw e}finally{c.release()}
         confirmedSource=await (readConfirmedSource??createReviewedShipStationConfirmedSourceReader())({
           orderId:scope.orderId,orderNumber:scope.order_number,shipmentId:scope.shipmentId,
           sourceId:scope.source_id,sku:scope.sku,quantity:scope.qty,trackingHash:scope.trackingHash});
       }
-      const owner = new WmsCanonicalClaimDispatchSourceOwner(true, flags.custodyOnly === true, flags.partitionMember===true, flags.postRefundCancelledSource===true,closedOrder,confirmedSource);
+      const owner = new WmsCanonicalClaimDispatchSourceOwner(true, flags.custodyOnly === true, flags.partitionMember===true, flags.postRefundCancelledSource===true,closedOrder,confirmedSource,flags.shipStationConfirmedCancelledSource===true);
       const resolver = new PostgresCanonicalClaimDispatchSourceCommandResolver(owner);
       const inventory = new PostgresCanonicalClaimInventoryRepository();
       const repository = new PostgresCanonicalClaimDispatchRepository(pool, owner, inventory, beforeCommit, () => new Date());
@@ -335,7 +335,7 @@ export function createHistoricalDispatchTool(pool: Pick<Pool, "connect">,
       }
       if (!flags.reviewHash || !/^[a-f0-9]{64}$/.test(flags.reviewHash)) fail("INVALID_ARGUMENT", "A reviewed hash is required");
       return repository.dispatchPrepared(async (client) => resolver.resolve(client, await readSourceRequest(client, flags)),
-        { expectedHash: flags.reviewHash, proof, publicationPolicy, ...(flags.shipStationClosedSource?{recordReviewEvidence:"historical_shipstation_closed_order_custody_v1" as const}:flags.shipStationConfirmedSource?{recordReviewEvidence:"historical_shipstation_confirmed_physical_source_v1" as const}:{}) });
+        { expectedHash: flags.reviewHash, proof, publicationPolicy, ...(flags.shipStationClosedSource?{recordReviewEvidence:"historical_shipstation_closed_order_custody_v1" as const}:(flags.shipStationConfirmedSource||flags.shipStationConfirmedCancelledSource)?{recordReviewEvidence:"historical_shipstation_confirmed_physical_source_v1" as const}:{}) });
     },
   };
 }

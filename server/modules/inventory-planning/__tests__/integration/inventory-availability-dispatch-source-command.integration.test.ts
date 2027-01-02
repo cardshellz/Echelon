@@ -595,6 +595,89 @@ describeDatabase.sequential("reviewed historical picked dispatch PostgreSQL owne
       expect(()=>parseFlags(["--shipstation-confirmed-source","--custody-only",other,...exact])).toThrow();
     expect(parseFlags(["--shipstation-confirmed-source","--custody-only",...exact])).toMatchObject({shipStationConfirmedSource:true,custodyOnly:true});
   });
+  const cancelledConfirmedFlags={...flags,custodyOnly:true,shipStationConfirmedCancelledSource:true};
+  const readCancelledConfirmed:ReadReviewedShipStationConfirmedSource=async scope=>{
+    const result=await readConfirmedSource(scope),order={...result.order,orderKey:"echelon-wms-shp-91"};
+    return {...result,order,closedOrders:[order]};
+  };
+  async function seedCancelledConfirmedSource(targetPool=pool){
+    await seedConfirmedSource(targetPool,false);
+    await targetPool.query(`ALTER TABLE wms.outbound_shipments ADD COLUMN IF NOT EXISTS shipstation_order_key text,
+        ADD COLUMN IF NOT EXISTS shipped_at timestamp,ADD COLUMN IF NOT EXISTS returned_at timestamp,ADD COLUMN IF NOT EXISTS lost_at timestamp,
+        ADD COLUMN IF NOT EXISTS address_changed_after_label boolean NOT NULL DEFAULT false,
+        ADD COLUMN IF NOT EXISTS held_at timestamp,ADD COLUMN IF NOT EXISTS on_hold_reason text,ADD COLUMN IF NOT EXISTS shipstation_order_id integer;
+      ALTER TABLE wms.physical_shipments ADD COLUMN IF NOT EXISTS ship_date timestamptz,ADD COLUMN IF NOT EXISTS shipping_engine_order_id bigint;
+      ALTER TABLE wms.carrier_dispatch_commands ADD COLUMN IF NOT EXISTS dispatch_occurred_at timestamptz;
+      ALTER TABLE wms.carrier_tracking_events ADD COLUMN IF NOT EXISTS event_occurred_at timestamptz;
+      ALTER TABLE wms.shipping_provider_label_links ADD COLUMN IF NOT EXISTS id bigint GENERATED ALWAYS AS IDENTITY,
+        ADD COLUMN IF NOT EXISTS shipment_request_id bigint,ADD COLUMN IF NOT EXISTS shipping_engine_order_id bigint,ADD COLUMN IF NOT EXISTS physical_shipment_id bigint;
+      CREATE TABLE IF NOT EXISTS wms.shipment_requests (id bigint PRIMARY KEY,wms_order_id integer,request_status text,legacy_wms_shipment_id integer);
+      CREATE TABLE IF NOT EXISTS wms.shipment_request_items (id bigint PRIMARY KEY,shipment_request_id bigint);
+      ALTER TABLE wms.shipment_request_items ADD COLUMN IF NOT EXISTS wms_order_item_id integer,ADD COLUMN IF NOT EXISTS quantity_requested integer,ADD COLUMN IF NOT EXISTS quantity_cancelled integer;
+      CREATE TABLE IF NOT EXISTS wms.shipping_engine_orders (id bigint PRIMARY KEY,shipment_request_id bigint,provider text,provider_order_id text);
+      UPDATE wms.outbound_shipments SET status='cancelled',cancelled_at='2026-12-01T10:00Z',shipped_at=NULL,tracking_number=NULL,external_fulfillment_id=NULL WHERE id=90;
+      INSERT INTO wms.outbound_shipments(id,order_id,status,shipstation_order_key) VALUES(91,70,'queued','echelon-wms-shp-91');
+      UPDATE wms.physical_shipments SET ship_date='2026-12-01T09:00Z',shipping_engine_order_id=500 WHERE id=700;
+      UPDATE wms.physical_shipment_items SET shipment_request_item_id=600 WHERE id=701;
+      UPDATE wms.carrier_dispatch_commands SET dispatch_occurred_at='2026-12-01T12:00Z',last_error_code='CARRIER_DISPATCH_PACKAGE_NOT_RESOLVED' WHERE id=1200;
+      UPDATE wms.carrier_tracking_events SET event_occurred_at='2026-12-01T12:00Z' WHERE id=1100;
+      INSERT INTO wms.shipment_requests(id,wms_order_id,request_status,legacy_wms_shipment_id) VALUES(400,70,'shipped',90);
+      INSERT INTO wms.shipment_request_items(id,shipment_request_id,wms_order_item_id,quantity_requested,quantity_cancelled) VALUES(600,400,71,5,0);
+      INSERT INTO wms.shipping_engine_orders(id,shipment_request_id,provider,provider_order_id) VALUES(500,400,'shipstation','998');
+      INSERT INTO wms.shipping_provider_label_links(shipping_provider_label_id,legacy_wms_shipment_id,physical_shipment_id,shipment_request_id,shipping_engine_order_id,source) VALUES
+        (1000,90,NULL,NULL,NULL,'provider_line_item_identity'),(1000,91,NULL,NULL,NULL,'legacy_provider_order_key'),
+        (1000,NULL,700,NULL,NULL,'provider_physical_identity'),(1000,NULL,NULL,400,NULL,'canonical_request_identity'),(1000,NULL,NULL,NULL,500,'provider_order_identity');`);
+  }
+  it("proved cancelled provider line projection is explicit and does not change either header",async()=>{
+    await seedCancelledConfirmedSource();
+    const before=await projectionSnapshot(),t=createHistoricalDispatchTool(pool,hook,undefined,readCancelledConfirmed);
+    await expect(t.run(confirmedFlags)).rejects.toMatchObject({code:"HISTORICAL_CONFIRMED_PROVIDER_SOURCE_UNPROVEN"});
+    const ready=await t.run(cancelledConfirmedFlags);
+    expect(ready).toMatchObject({status:"ready",reviewedShipStationConfirmedSource:{cancelledProjection:{
+      cancelled_header:90,original_order_key_header:91,request_item_id:"600",request_id:"400",engine_id:"500"}}});
+    expect(await projectionSnapshot()).toEqual(before);
+  });
+  it("accepts a proved cancelled projection's exact allocated physical source rather than requiring a legacy pointer",async()=>{
+    await seedCancelledConfirmedSource();await allocation();
+    // Historical physical request line is the exact cancelled source request.
+    await pool.query("UPDATE wms.physical_shipment_items SET shipment_request_item_id=600 WHERE id=701; UPDATE wms.package_allocation_source_lines SET shipment_request_item_id=NULL WHERE id=200");
+    const before=await projectionSnapshot();
+    const ready=await createHistoricalDispatchTool(pool,hook,undefined,readCancelledConfirmed).run(cancelledConfirmedFlags);
+    expect(ready).toMatchObject({status:"ready",reviewedShipStationConfirmedSource:{cancelledProjection:{cancelled_header:90,request_item_id:"600"}}});
+    expect(await projectionSnapshot()).toEqual(before);
+  });
+  it("binds a pre-label administrative hold and closed split provider identity without clearing the hold",async()=>{
+    await seedCancelledConfirmedSource();
+    await pool.query(`UPDATE wms.outbound_shipments SET held=true,held_at='2026-11-28T09:00',on_hold_reason='historical manual hold' WHERE id=90;
+      UPDATE wms.outbound_shipments SET shipstation_order_id=999 WHERE id=91;
+      UPDATE wms.shipping_engine_orders SET provider_order_id='999' WHERE id=500;`);
+    const reader:ReadReviewedShipStationConfirmedSource=async scope=>{
+      const result=await readCancelledConfirmed(scope);
+      return {...result,closedOrders:[result.order,{...result.order,orderId:999}]};
+    };
+    const before=await projectionSnapshot();
+    await expect(createHistoricalDispatchTool(pool,hook,undefined,readCancelledConfirmed).run(cancelledConfirmedFlags)).rejects.toBeDefined();
+    const ready=await createHistoricalDispatchTool(pool,hook,undefined,reader).run(cancelledConfirmedFlags);
+    expect(ready).toMatchObject({status:"ready",reviewedShipStationConfirmedSource:{cancelledProjection:{
+      held:true,holdReasonHash:expect.stringMatching(/^[a-f0-9]{64}$/),engine_provider_order_id:"999"}}});
+    expect(await projectionSnapshot()).toEqual(before);
+    expect(JSON.stringify(ready)).not.toContain("historical manual hold");
+  });
+  it.each([
+    ["no exact historical line link","DELETE FROM wms.shipping_provider_label_links WHERE source='provider_line_item_identity'"],
+    ["post-label hold","UPDATE wms.outbound_shipments SET held=true,held_at='2026-12-01T09:30',on_hold_reason='late hold' WHERE id=90"],
+    ["undated hold","UPDATE wms.outbound_shipments SET held=true,held_at=NULL,on_hold_reason='legacy hold' WHERE id=90"],
+    ["unexplained hold","UPDATE wms.outbound_shipments SET held=true,held_at='2026-11-28T09:00',on_hold_reason=NULL WHERE id=90"],
+    ["cancelled request","UPDATE wms.shipment_requests SET request_status='cancelled'"],
+    ["wrong provider key","UPDATE wms.outbound_shipments SET shipstation_order_key='different' WHERE id=91"],
+    ["cancellation before label","UPDATE wms.outbound_shipments SET cancelled_at='2026-12-01T08:00Z' WHERE id=90"],
+    ["carrier event before administrative cancellation","UPDATE wms.carrier_dispatch_commands SET dispatch_occurred_at='2026-12-01T09:30Z' WHERE id=1200"],
+    ["actual refund","UPDATE oms.oms_orders SET refunded_at=NOW(),financial_status='partially_refunded'"],
+  ])("cancelled provider source refuses %s",async(_name,patch)=>{
+    await seedCancelledConfirmedSource();await pool.query(patch);const before=await projectionSnapshot();
+    await expect(createHistoricalDispatchTool(pool,hook,undefined,readCancelledConfirmed).run(cancelledConfirmedFlags)).rejects.toBeDefined();
+    expect(await projectionSnapshot()).toEqual(before);
+  });
   it("previews exact provider operational closure without fabricated physical package or writes",async()=>{
     await seedProviderClosed();
     const before=await projectionSnapshot();
@@ -732,15 +815,17 @@ await real.query(migration);
         await projectionTx.query("UPDATE wms.outbound_shipments SET status='shipped' WHERE id=90");
         await check();
       }finally{await projectionTx.query("ROLLBACK");projectionTx.release();}
-      if(mode==="custody-only-shipstation-confirmed-source"){
-        await seedConfirmedSource(real,true);
-        const fullTool=createHistoricalDispatchTool(real,undefined,undefined,readConfirmedSource);
+      if(mode==="custody-only-shipstation-confirmed-source"||mode==="custody-only-shipstation-confirmed-cancelled-source"){
+        const cancelled=mode==="custody-only-shipstation-confirmed-cancelled-source";
+        if(cancelled)await seedCancelledConfirmedSource(real);else await seedConfirmedSource(real,true);
+        const selectedFlags=cancelled?cancelledConfirmedFlags:confirmedFlags;
+        const fullTool=createHistoricalDispatchTool(real,undefined,undefined,cancelled?readCancelledConfirmed:readConfirmedSource);
         const durable=async()=>Promise.all(["inventory.inventory_publication_outbox","inventory.publication_selection_work","oms.order_item_costs",
           "wms.outbound_shipments","wms.outbound_shipment_items","wms.orders","wms.order_items","wms.physical_shipments","wms.carrier_dispatch_commands","oms.oms_orders","oms.oms_order_lines"].map(async table=>(await real.query(`SELECT to_jsonb(row) value FROM ${table} row ORDER BY to_jsonb(row)::text`)).rows));
-        const before=await durable(),review=await fullTool.run(confirmedFlags);
+        const before=await durable(),review=await fullTool.run(selectedFlags);
         if(!("reviewHash" in review))throw Error("Expected confirmed provider review");
         expect(await durable()).toEqual(before);
-        const apply=()=>fullTool.run({...confirmedFlags,mode:"execute",reviewHash:review.reviewHash});
+        const apply=()=>fullTool.run({...selectedFlags,mode:"execute",reviewHash:review.reviewHash});
         const receipt=await apply();
         expect(receipt).toMatchObject({plan:{quantity:"5",physicalOnHandDelta:"0",reservedQuantityDelta:"0",command:{physicalShipmentId:"700",physicalShipmentItemId:"701"}}});
         expect(await durable()).toEqual(before);
@@ -967,6 +1052,7 @@ await real.query(migration);
   it("settles post-refund cancelled source with no new provider work",()=>fullPublicationFixture("custody-only-post-refund-cancelled"),60_000);
   it("settles later-delivered unaffected post-refund source with no new provider work",()=>fullPublicationFixture("custody-only-post-refund-delivered-later"),60_000);
   it("settles reviewed exact confirmed provider source on partial historical order with real publication fence",()=>fullPublicationFixture("custody-only-shipstation-confirmed-source"),60_000);
+  it("settles proved cancelled provider projection with real publication fence and unchanged headers",()=>fullPublicationFixture("custody-only-shipstation-confirmed-cancelled-source"),60_000);
   it("settles sibling historical custody through the real publication fence without changing correction or carrier command",()=>fullPublicationFixture("custody-only-sibling-correction"),60_000);
   it("settles an exact fully shipped partition member at a time with conservation and real publication fence",()=>fullPublicationFixture("custody-only-partition-member"),60_000);
   it("settles a proven duplicate-order-key reviewed root partition without clearing review or changing other owners",()=>fullPublicationFixture("custody-only-partition-member-reviewed-root"),60_000);
