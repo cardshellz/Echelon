@@ -50,6 +50,22 @@ describe("getFlowWaterfall", () => {
     }
   });
 
+  it("uses exactly one missed-pick count statement and refuses missing partition evidence", async () => {
+    const execute = vi.fn(async (_query: unknown) => ({ rows: [{ count: 0 }] }));
+    const observePickCorrections = vi.fn(() => ({ rows: [{ picker: 2, inventory: 3, cancelled: 1 }] }));
+    const db = { transaction: async (fn: (tx: any) => any) => fn(withWritebackObserver({ execute }, undefined, undefined, observePickCorrections)) };
+    const result = await getFlowWaterfall(db);
+    expect(observePickCorrections).toHaveBeenCalledTimes(1);
+    expect(execute.mock.calls.map(([query]) => JSON.stringify(query)).filter(text => text.includes("FROM wms.pick_corrections c"))).toHaveLength(0);
+    expect(result.issues.filter(issue => issue.code.startsWith("PICK_CORRECTION_")).map(issue => [issue.code, issue.count])).toEqual([
+      ["PICK_CORRECTION_PICKER_ACTION_REQUIRED", 2],
+      ["PICK_CORRECTION_CANCELLED_ORDER_REVIEW", 1],
+      ["PICK_CORRECTION_INVENTORY_BLOCKED", 3],
+    ]);
+    const missing = { transaction: async (fn: (tx: any) => any) => fn(withWritebackObserver({ execute }, undefined, undefined, () => ({ rows: [] }))) };
+    await expect(getFlowWaterfall(missing)).rejects.toThrow("Missed-pick bucket counts are unavailable");
+  });
+
   it("defaults to a 30-day window when none is provided", async () => {
     const result = await getFlowWaterfall(fakeDb());
     expect(result.windowDays).toBe(30);
