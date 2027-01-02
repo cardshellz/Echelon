@@ -1141,6 +1141,29 @@
       "configuration": "verification/control-tower-segmented-projection/skip-resume.cfg",
       "expected": "violation",
       "invariant": "DurableContinuation"
+    },
+    {
+      "model": "verification/carrier-collector-scan/CarrierCollectorScan.tla",
+      "configuration": "verification/carrier-collector-scan/CarrierCollectorScan.cfg",
+      "expected": "pass"
+    },
+    {
+      "model": "verification/carrier-collector-scan/CarrierCollectorScan.tla",
+      "configuration": "verification/carrier-collector-scan/version-drift.cfg",
+      "expected": "violation",
+      "invariant": "VersionAgreement"
+    },
+    {
+      "model": "verification/carrier-collector-scan/CarrierCollectorScan.tla",
+      "configuration": "verification/carrier-collector-scan/requery.cfg",
+      "expected": "violation",
+      "invariant": "SingleCursorQuery"
+    },
+    {
+      "model": "verification/carrier-collector-scan/CarrierCollectorScan.tla",
+      "configuration": "verification/carrier-collector-scan/duplicate.cfg",
+      "expected": "violation",
+      "invariant": "UniqueOrderedKeys"
     }
   ]
 }

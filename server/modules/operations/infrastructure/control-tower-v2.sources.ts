@@ -986,13 +986,8 @@ const CARRIER_EVIDENCE_CONTENT: Record<string, {
   },
 };
 
-export const carrierTrackingSource: ControlTowerSourceAdapter<Record<string, unknown>> = {
-  name: "carrier_tracking_evidence",
-  sourceNamespace: "wms.carrier_tracking_authority",
-  sourceType: "carrier_tracking_exception",
-  projectionVersion: 2,
-  async loadPage(client, now, page) {
-    const result = await client.query(`
+const CARRIER_TRACKING_PROJECTION_VERSION = 3;
+const CARRIER_TRACKING_QUERY = `
       WITH label_link_targets AS (
         SELECT
           link.id AS link_id,
@@ -1791,17 +1786,47 @@ export const carrierTrackingSource: ControlTowerSourceAdapter<Record<string, unk
          'carrier_tracking_label_poll_review',
          'carrier_tracking_label_poll_stalled'
        )
-      WHERE $4::TEXT IS NULL OR issues.source_key > $4::TEXT
-      ORDER BY issues.source_key
+      WHERE $4::TEXT IS NULL OR issues.source_key COLLATE "C" > $4::TEXT
+      ORDER BY issues.source_key COLLATE "C"
       LIMIT $5::INTEGER
-    `, [
-      now.toISOString(),
-      CARRIER_LABEL_LINK_GRACE_MINUTES,
-      CARRIER_ACCEPTANCE_GRACE_MINUTES,
-      page.cursor,
-      page.limit,
-    ]);
+    `;
+function carrierTrackingQueryArgs(now: Date, cursor: string | null, limit: number) {
+  return [now.toISOString(), CARRIER_LABEL_LINK_GRACE_MINUTES, CARRIER_ACCEPTANCE_GRACE_MINUTES, cursor, limit];
+}
+
+export const carrierTrackingSource: ControlTowerSourceAdapter<Record<string, unknown>> = {
+  name: "carrier_tracking_evidence",
+  sourceNamespace: "wms.carrier_tracking_authority",
+  sourceType: "carrier_tracking_exception",
+  projectionVersion: CARRIER_TRACKING_PROJECTION_VERSION,
+  resumeTruncatedScan: "ascii",
+  async loadPage(client, now, page) {
+    const result = await client.query(CARRIER_TRACKING_QUERY, carrierTrackingQueryArgs(now, page.cursor, page.limit));
     return sourcePage(result.rows, "source_key", page.limit);
+  },
+  async openPagedScan(client, now, initialCursor, maxRows) {
+    // The cursor lives only in the existing repeatable-read source transaction.
+    // One ordered, capped query replaces hundreds of full re-evaluations.
+    if (!Number.isSafeInteger(maxRows) || maxRows <= 0 || maxRows > 2_000_000) throw new Error("Invalid carrier source scan budget");
+    await client.query("DECLARE control_tower_carrier_scan NO SCROLL CURSOR FOR " + CARRIER_TRACKING_QUERY,
+      carrierTrackingQueryArgs(now, initialCursor, maxRows));
+    let previous = initialCursor;
+    let remaining = maxRows;
+    return async page => {
+      if (page.cursor !== previous || !Number.isSafeInteger(page.limit) || page.limit <= 0 || page.limit > remaining) {
+        throw new Error("Invalid carrier source cursor request");
+      }
+      const result = await client.query(`FETCH FORWARD ${page.limit} FROM control_tower_carrier_scan`);
+      // C collation and restricted ASCII identities agree with JS lexical ordering.
+      for (const row of result.rows) {
+        const key = row.source_key;
+        if (typeof key !== "string" || !/^[a-z][a-z0-9_:-]{1,199}$/.test(key)
+            || (previous !== null && key <= previous)) throw new Error("Non-advancing carrier source identity");
+        previous = key;
+      }
+      remaining -= result.rows.length;
+      return sourcePage(result.rows, "source_key", page.limit);
+    };
   },
   projectRow(row) {
     const code = String(row.issue_code ?? "").trim();
@@ -1859,7 +1884,7 @@ export const carrierTrackingSource: ControlTowerSourceAdapter<Record<string, unk
       sourceNamespace: "wms.carrier_tracking_authority",
       sourceType: "carrier_tracking_exception",
       sourceKey,
-      projectionVersion: 3,
+      projectionVersion: CARRIER_TRACKING_PROJECTION_VERSION,
       domain: "shipping",
       code,
       entityType: dispatchCommandId

@@ -15,6 +15,14 @@ import {
   wmsReconciliationSource,
 } from "../../infrastructure/control-tower-v2.sources";
 
+function validatedCarrierRow(row: Record<string, unknown>, now: Date): ProjectedControlTowerWorkItem {
+  const projected = projectSourceRows({adapter: carrierTrackingSource, rows: [row], now});
+  expect(projected.errors).toEqual([]);
+  expect(projected.rowsValid).toBe(1);
+  expect(projected.items[0].projectionVersion).toBe(carrierTrackingSource.projectionVersion);
+  return projected.items[0];
+}
+
 function projectedItem(sourceKey: string): ProjectedControlTowerWorkItem {
   const base = {
     sourceNamespace: "test.source",
@@ -313,7 +321,8 @@ describe("Control Tower V2 domain", () => {
     expect(queryText).toContain(
       "acceptance_poll.poll_status IN ('pending', 'processing', 'waiting', 'retry', 'complete')",
     );
-    expect(queryText).toContain("issues.source_key >");
+    expect(queryText).toContain('issues.source_key COLLATE "C" >');
+    expect(queryText).toContain('ORDER BY issues.source_key COLLATE "C"');
     expect(queryValues).toEqual(["2026-07-20T12:00:00.000Z", 15, 1080, null, 100]);
   });
 
@@ -332,7 +341,7 @@ describe("Control Tower V2 domain", () => {
   });
 
   it("projects an exhausted webhook hydration as an actionable review issue", () => {
-    const item = carrierTrackingSource.projectRow({
+    const item = validatedCarrierRow({
       source_key: "receipt:301:hydration_review",
       issue_code: "carrier_tracking_hydration_review",
       label_id: null,
@@ -366,7 +375,7 @@ describe("Control Tower V2 domain", () => {
   });
 
   it("projects a permanently rejected tracking subscription with its provider error", () => {
-    const item = carrierTrackingSource.projectRow({
+    const item = validatedCarrierRow({
       source_key: "label:12:subscription_review",
       issue_code: "carrier_tracking_subscription_review",
       label_id: 12,
@@ -417,7 +426,7 @@ describe("Control Tower V2 domain", () => {
   });
 
   it("projects an exhausted exact-label poll as an actionable review issue", () => {
-    const item = carrierTrackingSource.projectRow({
+    const item = validatedCarrierRow({
       source_key: "label:13:poll_review",
       issue_code: "carrier_tracking_label_poll_review",
       label_id: 13,
@@ -462,7 +471,7 @@ describe("Control Tower V2 domain", () => {
   });
 
   it("projects a failed carrier dispatch command as an order-linked blocker", () => {
-    const item = carrierTrackingSource.projectRow({
+    const item = validatedCarrierRow({
       source_key: "dispatch:701:review",
       issue_code: "carrier_dispatch_command_review",
       label_id: 12,
@@ -502,7 +511,7 @@ describe("Control Tower V2 domain", () => {
   });
 
   it("shows an exact human correction wait as such rather than an overdue transport retry", () => {
-    const item=carrierTrackingSource.projectRow({
+    const item=validatedCarrierRow({
       source_key:"dispatch:701:retry_overdue",issue_code:"carrier_dispatch_picker_correction_wait",label_id:12,event_id:101,receipt_id:null,
       provider:"shipstation",provider_label_id:"442000003",tracking_number:"1Z999AA10123456785",label_status:"active",link_count:1,
       wms_order_id:204901,order_number:"#60002",order_numbers:["#60002"],provider_status_code:null,
@@ -513,7 +522,7 @@ describe("Control Tower V2 domain", () => {
     expect(item.recommendedAction).toContain("Do not requeue");
   });
   it("projects an overdue carrier acceptance scan as a shipping exception", () => {
-    const item = carrierTrackingSource.projectRow({
+    const item = validatedCarrierRow({
       source_key: "label:10:acceptance_overdue",
       issue_code: "carrier_acceptance_overdue",
       label_id: 10,
@@ -552,7 +561,7 @@ describe("Control Tower V2 domain", () => {
   });
 
   it("projects confirmed movement on a voided label as a blocker", () => {
-    const item = carrierTrackingSource.projectRow({
+    const item = validatedCarrierRow({
       source_key: "label:11:voided_movement",
       issue_code: "voided_label_carrier_movement",
       label_id: 11,
@@ -582,7 +591,7 @@ describe("Control Tower V2 domain", () => {
   });
 
   it("projects missing authenticated webhook evidence as an ingestion blocker", () => {
-    const item = carrierTrackingSource.projectRow({
+    const item = validatedCarrierRow({
       source_key: "event:92:receipt_missing",
       issue_code: "carrier_tracking_receipt_missing",
       label_id: null,
@@ -615,7 +624,7 @@ describe("Control Tower V2 domain", () => {
   });
 
   it("projects a retained but rejected authenticated payload as an actionable shipping issue", () => {
-    const item = carrierTrackingSource.projectRow({
+    const item = validatedCarrierRow({
       source_key: "receipt:93:payload_rejected",
       issue_code: "carrier_tracking_payload_rejected",
       label_id: null,
