@@ -740,6 +740,34 @@ suite.sequential("canonical picker case conversions with active quantity authori
     expect(await evidence()).toEqual(before);
   });
 
+  it("shows every unresolved missed pick in exactly one supervisor queue without holding or replaying shipments", async () => {
+    await context.pool.query(`UPDATE wms.orders SET warehouse_status='shipped' WHERE id=2;
+      UPDATE wms.order_items SET fulfilled_quantity=2 WHERE id=21;
+      INSERT INTO wms.physical_shipments(id,provider,provider_physical_shipment_id,status) VALUES(20,'shipstation','missed-pick-visibility','shipped');`);
+    const db=drizzle(context.pool);
+    await observeMissingPick(db,{orderItemId:21,physicalShipmentId:20,declaredQuantity:2,pickedQuantity:0,occurredAt:now});
+    const id=(await context.pool.query("SELECT id FROM wms.pick_corrections WHERE order_item_id=21")).rows[0].id;
+    const codes=["PICK_CORRECTION_PICKER_ACTION_REQUIRED","PICK_CORRECTION_INVENTORY_BLOCKED","PICK_CORRECTION_CANCELLED_ORDER_REVIEW"];
+    const check=async(expected:number|null,action?:string)=>{
+      const before=await evidence();
+      const results=await Promise.all(codes.map(code=>getFlowBucketSamples(db,code)));
+      expect(results.map(r=>r.rows.length)).toEqual(codes.map((_code,index)=>Number(index===expected)));
+      if(expected!==null)expect(results[expected].rows[0]).toMatchObject({
+        correction_id:id,order_item_id:21,physical_shipment_id:"20",missing_pick_quantity:2,
+        reserved_source_qty:"1",action_owner:expected===0?"warehouse_picker":"inventory_control",evidence_required:action});
+      if(expected!==null)expect(results[expected].rows[0]).toHaveProperty("first_flagged_at");
+      expect(await evidence()).toEqual(before);
+    };
+    await check(0,"PICKER_CONFIRMATION_REQUIRED");
+    await context.pool.query("UPDATE wms.pick_corrections SET state='picking_required',answer='no',assigned_picker_id='picker',updated_at=NOW() WHERE id=$1",[id]);
+    await check(0,"CORRECTIVE_SCAN_REQUIRED");
+    await context.pool.query("UPDATE wms.pick_corrections SET answer='yes',updated_at=NOW() WHERE id=$1",[id]);
+    await check(1,"HISTORICAL_CONVERSION_EVIDENCE_REQUIRED");
+    await context.pool.query("UPDATE wms.orders SET warehouse_status='cancelled' WHERE id=2");
+    await check(2,"CANCELLED_ORDER_CUSTODY_REVIEW");
+    await context.pool.query("UPDATE wms.pick_corrections SET state='resolved' WHERE id=$1",[id]);
+    await check(null);
+  });
   it("exposes exact correction source quantities and blockers without changing inventory", async () => {
     await context.pool.query(`UPDATE wms.orders SET warehouse_status='shipped' WHERE id=2;
       UPDATE wms.order_items SET fulfilled_quantity=2 WHERE id=21;
