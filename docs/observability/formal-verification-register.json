@@ -1339,6 +1339,17 @@
             }
           ],
           "remainingProof": "Verify deployed scheduler and dashboard under ordinary production load and natural timeouts, directly identified canonical package scopes and separately counted unresolved identity, and durable historical checkpoint progression and wrap. Repeated same-provider recent failures before retry ownership may still starve later recent candidates; this historical proof does not establish recent-lane fairness. No full production acceptance from bounded synthetic output or CI."
+        },
+        {
+          "invariant": "The System Health flow snapshot has an independently locked due-check lane. A slow work-item projector cannot suppress snapshot refresh, nor can a slow snapshot suppress work-item projection; failures and overlapping ticks do not invent fresh evidence.",
+          "evidence": [
+            {
+              "kind": "unit",
+              "file": "server/modules/operations/__tests__/unit/control-tower-v2.scheduler.test.ts",
+              "caseName": "keeps the snapshot due checker independent while the projector is blocked"
+            }
+          ],
+          "remainingProof": "Verify natural deployed snapshot refresh while work-item projection is still active. Compare generated timestamp, scope and missed-pick buckets with independent current correction evidence."
         }
       ]
     },
