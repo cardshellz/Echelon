@@ -33902,6 +33902,40 @@ CREATE TABLE membership.vendor_wallets (
 
 
 --
+-- Name: virtual_bundles; Type: TABLE; Schema: membership; Owner: -
+--
+
+CREATE TABLE membership.virtual_bundles (
+    id character varying DEFAULT (gen_random_uuid())::text NOT NULL,
+    slug text NOT NULL,
+    title text NOT NULL,
+    subtitle text,
+    description text,
+    badge_text text,
+    discount_label text DEFAULT 'Bundle discount'::text NOT NULL,
+    status text DEFAULT 'draft'::text NOT NULL,
+    pricing_mode text DEFAULT 'fixed_price'::text NOT NULL,
+    fixed_price_cents integer,
+    plan_prices jsonb DEFAULT '{}'::jsonb NOT NULL,
+    percent_off_bp integer,
+    stacking_policy text DEFAULT 'count_toward_cart_steps'::text NOT NULL,
+    discount_codes text DEFAULT 'block_when_discounted'::text NOT NULL,
+    max_per_order integer DEFAULT 10 NOT NULL,
+    components jsonb DEFAULT '[]'::jsonb NOT NULL,
+    created_by text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT virtual_bundles_discount_codes_chk CHECK ((discount_codes = ANY (ARRAY['block_when_discounted'::text, 'allow'::text]))),
+    CONSTRAINT virtual_bundles_fixed_price_chk CHECK (((fixed_price_cents IS NULL) OR (fixed_price_cents > 0))),
+    CONSTRAINT virtual_bundles_max_per_order_chk CHECK (((max_per_order >= 1) AND (max_per_order <= 50))),
+    CONSTRAINT virtual_bundles_percent_off_chk CHECK (((percent_off_bp IS NULL) OR ((percent_off_bp >= 100) AND (percent_off_bp <= 9000)))),
+    CONSTRAINT virtual_bundles_pricing_mode_chk CHECK ((pricing_mode = ANY (ARRAY['fixed_price'::text, 'percent_off'::text]))),
+    CONSTRAINT virtual_bundles_stacking_policy_chk CHECK ((stacking_policy = ANY (ARRAY['count_toward_cart_steps'::text, 'best_deal_only'::text]))),
+    CONSTRAINT virtual_bundles_status_chk CHECK ((status = ANY (ARRAY['draft'::text, 'active'::text, 'archived'::text])))
+);
+
+
+--
 -- Name: notification_preferences; Type: TABLE; Schema: notifications; Owner: -
 --
 
@@ -53979,6 +54013,22 @@ ALTER TABLE ONLY membership.vendor_wallets
 
 
 --
+-- Name: virtual_bundles virtual_bundles_pkey; Type: CONSTRAINT; Schema: membership; Owner: -
+--
+
+ALTER TABLE ONLY membership.virtual_bundles
+    ADD CONSTRAINT virtual_bundles_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: virtual_bundles virtual_bundles_slug_key; Type: CONSTRAINT; Schema: membership; Owner: -
+--
+
+ALTER TABLE ONLY membership.virtual_bundles
+    ADD CONSTRAINT virtual_bundles_slug_key UNIQUE (slug);
+
+
+--
 -- Name: notification_preferences notification_preferences_pkey; Type: CONSTRAINT; Schema: notifications; Owner: -
 --
 
@@ -62937,6 +62987,13 @@ CREATE UNIQUE INDEX uq_member_subscriptions_stripe_subscription_id ON membership
 --
 
 CREATE UNIQUE INDEX uq_pba_plan_benefit_group ON membership.plan_benefit_assignments USING btree (plan_id, benefit_id, shipping_group_id) NULLS NOT DISTINCT;
+
+
+--
+-- Name: virtual_bundles_status_idx; Type: INDEX; Schema: membership; Owner: -
+--
+
+CREATE INDEX virtual_bundles_status_idx ON membership.virtual_bundles USING btree (status);
 
 
 --
