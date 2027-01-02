@@ -9,6 +9,8 @@ import { canonicalClaimDispatchSourceRequestSchema, assertCommittedPartitionSibl
 import { readHistoricalPostRefundSource, type ReviewedPostRefundCarrier } from "./reviewed-historical-post-refund-source";
 import { readHistoricalShipStationClosedSource } from "./reviewed-historical-shipstation-closed-source";
 import type { ReviewedShipStationClosedOrder } from "@shared/types/reviewed-shipstation-closed-order";
+import { readHistoricalConfirmedProviderSource, type ReviewedConfirmedProviderCarrier } from "./reviewed-historical-confirmed-provider-source";
+import type { ReviewedShipStationConfirmedSource } from "@shared/types/reviewed-shipstation-confirmed-source";
 
 const id = z.number().int().positive().max(2_147_483_647);
 const bigintId = z.string().regex(/^[1-9][0-9]{0,18}$/);
@@ -60,7 +62,9 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
     private readonly allowHistoricalSiblingWait = false,
     private readonly allowHistoricalPartitionMember = false,
     private readonly allowHistoricalPostRefundCancelledSource = false,
-    private readonly reviewedShipStationClosedOrder?: ReviewedShipStationClosedOrder) {}
+    private readonly reviewedShipStationClosedOrder?: ReviewedShipStationClosedOrder,
+    private readonly reviewedShipStationConfirmedSource?: ReviewedShipStationConfirmedSource,
+    private readonly allowConfirmedCancelledProjection = false) {}
 
   async historicalProof(client: Parameters<CanonicalClaimDispatchSourceOwner["lockDispatchSource"]>[0]["client"],
     command: import("@shared/types/inventory-availability-dispatch").CanonicalClaimDispatchCommand, locked: boolean) {
@@ -81,6 +85,14 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
       const postRefundCancelledSource=await readHistoricalPostRefundSource(client,ids,locked);
       const proof=await assertWholeCarrierConfirmedPhysicalSource(client,ids,locked,true,false,postRefundCancelledSource.carrier);
       return {...proof,partition:null,shipmentReview:null,postRefundCancelledSource};
+    }
+    if (this.reviewedShipStationConfirmedSource) {
+      requireFact(!this.allowHistoricalPartitionMember && !this.allowHistoricalPostRefundCancelledSource && !this.reviewedShipStationClosedOrder,
+        "HISTORICAL_CONFIRMED_PROVIDER_SOURCE_UNPROVEN", "Physical provider review must be an explicit whole source");
+      const shipStationConfirmedSource=await readHistoricalConfirmedProviderSource(client,ids,this.reviewedShipStationConfirmedSource,locked,this.allowConfirmedCancelledProjection);
+      const proof=await assertWholeCarrierConfirmedPhysicalSource(client,ids,locked,true,false,undefined,shipStationConfirmedSource.carrier);
+      const shipmentReview=await assertHistoricalShipmentReviewMapping(client,ids.sourceShipmentItemId,ids.physicalShipmentItemId);
+      return {...proof,partition:null,shipmentReview,shipStationConfirmedSource};
     }
     if (this.allowHistoricalPartitionMember) {
       const proof = await readHistoricalPartitionMember(client, ids, locked);
@@ -161,14 +173,25 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
     requireFact(header.id === command.outboundShipmentId && header.order_id === command.orderId,
       "WMS_DISPATCH_IDENTITY_MISMATCH", "Source shipment belongs to another order");
     await assertShipmentNotRetiredPg(client, command.outboundShipmentId, command.sourceShipmentItemId);
-    requireFact(!header.held, "WMS_DISPATCH_HELD", "The source shipment is held");
+    // Only the explicit historical cancelled-projection policy can preserve an
+    // old pre-label hold. The exact owner proof below establishes chronology,
+    // order/line authority and later physical custody without releasing the hold.
+    requireFact(!header.held || (this.reviewedHistorical&&this.allowConfirmedCancelledProjection&&
+      !!this.reviewedShipStationConfirmedSource&&header.status==="cancelled"),
+      "WMS_DISPATCH_HELD", "The source shipment is held");
     const postRefundCancelled=this.reviewedHistorical&&this.allowHistoricalPostRefundCancelledSource&&
       !this.allowHistoricalPartitionMember&&header.status==="cancelled"&&header.cancelled&&!header.requires_review;
     requireFact(!this.allowHistoricalPostRefundCancelledSource||postRefundCancelled,"WMS_DISPATCH_NOT_AUTHORIZED",
       "Explicit post-refund repair requires the cancelled historical source");
     const providerClosed=this.reviewedHistorical&&this.reviewedShipStationClosedOrder!==undefined&&!this.allowHistoricalPartitionMember&&!this.allowHistoricalPostRefundCancelledSource&&header.status==="queued"&&!header.cancelled&&!header.requires_review;
     requireFact(!this.reviewedShipStationClosedOrder||providerClosed,"HISTORICAL_SHIPSTATION_CLOSED_SOURCE_UNPROVEN","Provider closure requires the sole queued legacy header");
-    requireFact((providerClosed||postRefundCancelled||(header.status === "shipped" && !header.cancelled && (!header.requires_review || this.reviewedHistorical))) && !header.voided
+    const confirmedCancelled=this.reviewedHistorical&&this.allowConfirmedCancelledProjection&&!!this.reviewedShipStationConfirmedSource&&
+      header.status==="cancelled"&&header.cancelled&&!header.requires_review;
+    requireFact(!this.reviewedShipStationConfirmedSource||(this.reviewedHistorical&&!this.allowHistoricalPartitionMember&&
+      !this.allowHistoricalPostRefundCancelledSource&&!this.reviewedShipStationClosedOrder&&
+      (this.allowConfirmedCancelledProjection?confirmedCancelled:header.status==="shipped")),
+      "HISTORICAL_CONFIRMED_PROVIDER_SOURCE_UNPROVEN", "Confirmed provider review requires exact historical physical source state");
+    requireFact((providerClosed||postRefundCancelled||confirmedCancelled||(header.status === "shipped" && !header.cancelled && (!header.requires_review || this.reviewedHistorical))) && !header.voided
       && header.shipment_purpose === "customer_fulfillment" && header.replaces_shipment_id === null,
     "WMS_DISPATCH_NOT_AUTHORIZED", "Dispatch requires an unheld, shipped customer source without cancellation, replacement or review");
 
@@ -236,6 +259,8 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
       partitioned = true;
     }
     requireFact(physicalRows.rows.length <= 1, "WMS_DISPATCH_PHYSICAL_CONFLICT", "Multiple physical items claim the same source; split-source partition requires review");
+    requireFact(!this.reviewedShipStationConfirmedSource||(this.reviewedHistorical&&!partitioned&&!providerClosed&&!postRefundCancelled),
+      "HISTORICAL_CONFIRMED_PROVIDER_SOURCE_UNPROVEN", "Confirmed provider review requires one whole, nonpartitioned physical source");
     if(providerClosed) {
       requireFact(physicalRows.rows.length===0&&source.from_location_id!==null,"HISTORICAL_SHIPSTATION_CLOSED_SOURCE_UNPROVEN","Provider closure cannot infer a source bin or bypass physical custody");
       await readHistoricalShipStationClosedSource(client,command,this.reviewedShipStationClosedOrder!,locked);
@@ -273,8 +298,9 @@ export class WmsCanonicalClaimDispatchSourceOwner implements CanonicalClaimDispa
         const ids={sourceShipmentItemId: source.id, orderItemId: item.id, productVariantId: command.productVariantId,
           physicalShipmentItemId: identity.id, physicalShipmentId: identity.physical_shipment_id, quantity: source.qty};
         const postRefundProof=postRefundCancelled?await readHistoricalPostRefundSource(client,ids,locked):undefined;
+        const confirmedProof=this.reviewedShipStationConfirmedSource?await readHistoricalConfirmedProviderSource(client,ids,this.reviewedShipStationConfirmedSource,locked,this.allowConfirmedCancelledProjection):undefined;
         await assertWholeCarrierConfirmedPhysicalSource(client,ids,locked,this.reviewedHistorical,
-          postRefundCancelled?false:this.allowHistoricalSiblingWait,postRefundProof?.carrier);
+          postRefundCancelled||confirmedProof?false:this.allowHistoricalSiblingWait,postRefundProof?.carrier,confirmedProof?.carrier);
       }
       // The ordinary header guard remains fail-closed. Historical mode may
       // settle only independently proven shipped custody, never clear a flag
@@ -343,7 +369,11 @@ export async function assertWholeCarrierConfirmedPhysicalSource(
   ids: { sourceShipmentItemId: number; orderItemId: number; productVariantId: number;
     physicalShipmentItemId: string; physicalShipmentId: string; quantity: number },
   locked: boolean, historical: boolean, allowHistoricalSiblingWait = false, postRefundCarrier?:ReviewedPostRefundCarrier,
+  confirmedProviderCarrier?:ReviewedConfirmedProviderCarrier,
 ) {
+  requireFact(!confirmedProviderCarrier||(historical&&!allowHistoricalSiblingWait&&!postRefundCarrier&&
+    ["CARRIER_DISPATCH_PROVIDER_LOOKUP_FAILED","CARRIER_DISPATCH_APPLICATION_FAILED","CARRIER_DISPATCH_PACKAGE_NOT_RESOLVED"].includes(confirmedProviderCarrier.last_error_code)),
+    "WMS_DISPATCH_NOT_AUTHORIZED", "Explicit confirmed provider source proof cannot change normal carrier authority");
   requireFact(!postRefundCarrier||(historical&&!allowHistoricalSiblingWait),"WMS_DISPATCH_NOT_AUTHORIZED",
     "The unresolved-package exception is only for explicitly reviewed post-refund history");
   const physical = (await client.query(`SELECT item.package_allocation_entry_id::text AS entry_id,
@@ -422,6 +452,8 @@ export async function assertWholeCarrierConfirmedPhysicalSource(
   const siblingWait = historical && allowHistoricalSiblingWait;
   const historicalPredicate = postRefundCarrier
     ? "(command.id=$4::bigint AND event.event_hash=$5 AND command.status='review_required' AND command.source='carrier_tracking_reconciler' AND command.last_error_code='CARRIER_DISPATCH_PACKAGE_NOT_RESOLVED' AND command.lease_owner IS NULL AND command.lease_expires_at IS NULL)"
+    : confirmedProviderCarrier
+    ? "(command.id=$4::bigint AND event.event_hash=$5 AND command.status='review_required' AND command.source='carrier_tracking_reconciler' AND command.last_error_code=$6 AND command.lease_owner IS NULL AND command.lease_expires_at IS NULL AND command.next_attempt_at IS NULL AND command.succeeded_at IS NULL)"
     : siblingWait
     ? `(${reviewedHistoricalCarrierCommandPredicate} OR (
         command.status='retry_scheduled' AND command.last_error_code='PICK_CORRECTION_REQUIRED'
@@ -448,7 +480,8 @@ export async function assertWholeCarrierConfirmedPhysicalSource(
         WHERE current_match.carrier_tracking_event_id=event.id ORDER BY current_match.created_at DESC,current_match.id DESC LIMIT 1)
     ORDER BY event.id LIMIT 2${locked ? " FOR UPDATE OF label,event,command" : ""}`,
   [physical.provider, physical.provider_physical_shipment_id, physical.tracking_number,
-    ...(postRefundCarrier?[postRefundCarrier.command_id,postRefundCarrier.event_hash]:[])]);
+    ...(postRefundCarrier?[postRefundCarrier.command_id,postRefundCarrier.event_hash]:confirmedProviderCarrier?
+      [confirmedProviderCarrier.command_id,confirmedProviderCarrier.event_hash,confirmedProviderCarrier.last_error_code]:[])]);
   requireFact(carrier.rows.length === 1, "WMS_DISPATCH_CARRIER_PROOF_REQUIRED",
     "Commercial shipment or label is not enough: one exact current matched carrier possession event is required");
   requireFact(allocation === null || ((allocation.shipping_provider_label_id === null

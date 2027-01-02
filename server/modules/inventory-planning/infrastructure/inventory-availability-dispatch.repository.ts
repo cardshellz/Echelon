@@ -120,7 +120,7 @@ export class PostgresCanonicalClaimDispatchRepository implements CanonicalClaimD
    */
   async dispatchPrepared(
     prepareCommand: (client: PoolClient) => Promise<CanonicalClaimDispatchCommand>,
-    review?: { expectedHash: string; proof: ReviewedCanonicalDispatchProof; publicationPolicy?: HistoricalDispatchPublicationPolicy; recordReviewEvidence?: "historical_shipstation_closed_order_custody_v1" },
+    review?: { expectedHash: string; proof: ReviewedCanonicalDispatchProof; publicationPolicy?: HistoricalDispatchPublicationPolicy; recordReviewEvidence?: "historical_shipstation_closed_order_custody_v1" | "historical_shipstation_confirmed_physical_source_v1" },
   ): Promise<CanonicalClaimDispatchReceipt> {
     const clockValue = this.clock();
     if (!(clockValue instanceof Date) || Number.isNaN(clockValue.getTime())) {
@@ -176,25 +176,49 @@ export class PostgresCanonicalClaimDispatchRepository implements CanonicalClaimD
         });
         await persistJournal(client, receipt, mutation.inventoryTransactionId, evidence.claim.status);
         if (review?.recordReviewEvidence) {
-          const closure=(reviewedEvidence as {wmsProof?:{shipStationClosedOrder?:{
-            policy?:string;authority?:string;scope?:{header_id?:number;source_id?:number;order_id?:number};
-            provider?:{status?:string;shipmentCount?:number}
-          }}}|undefined)?.wmsProof?.shipStationClosedOrder;
-          if (review.recordReviewEvidence !== "historical_shipstation_closed_order_custody_v1" ||
-            review.publicationPolicy !== "prove_no_exposure_change" || command.physicalShipmentId !== null ||
-            command.physicalShipmentItemId !== null || closure?.policy!==review.recordReviewEvidence ||
-            closure.authority!=="provider_order_closed_not_carrier_possession" || closure.scope?.header_id!==command.outboundShipmentId ||
-            closure.scope?.order_id!==command.orderId || closure.scope?.source_id!==command.sourceShipmentItemId ||
-            closure.provider?.status!=="shipped" || closure.provider.shipmentCount!==0) {
-            fail("CLAIM_DISPATCH_REVIEW_EVIDENCE_INVALID", "Provider closure review evidence requires a neutral, nonphysical reviewed dispatch");
+          const reviewEvidence=reviewedEvidence as {wmsProof?:{
+            shipStationClosedOrder?:{
+              policy?:string;authority?:string;scope?:{header_id?:number;source_id?:number;order_id?:number};
+              provider?:{status?:string;shipmentCount?:number}
+            };
+            shipStationConfirmedSource?:{
+              policy?:string;authority?:string;scope?:{shipment_id?:number;source_id?:number;order_id?:number;physical_id?:string;physical_item_id?:string};
+              provider?:{order?:{status?:string};sourceId?:number};carrier?:{command_id?:string;event_hash?:string;last_error_code?:string}
+            }
+          }}|undefined;
+          let eventType:string,authority:string;
+          if(review.recordReviewEvidence==="historical_shipstation_closed_order_custody_v1"){
+            const closure=reviewEvidence?.wmsProof?.shipStationClosedOrder;
+            if (review.publicationPolicy !== "prove_no_exposure_change" || command.physicalShipmentId !== null ||
+                command.physicalShipmentItemId !== null || closure?.policy!==review.recordReviewEvidence ||
+                closure.authority!=="provider_order_closed_not_carrier_possession" || closure.scope?.header_id!==command.outboundShipmentId ||
+                closure.scope?.order_id!==command.orderId || closure.scope?.source_id!==command.sourceShipmentItemId ||
+                closure.provider?.status!=="shipped" || closure.provider.shipmentCount!==0) {
+              fail("CLAIM_DISPATCH_REVIEW_EVIDENCE_INVALID", "Provider closure review evidence requires a neutral, nonphysical reviewed dispatch");
+            }
+            eventType="historical_shipstation_order_closed";authority="provider_order_closed_not_carrier_possession";
+          }else if(review.recordReviewEvidence==="historical_shipstation_confirmed_physical_source_v1"){
+            const confirmed=reviewEvidence?.wmsProof?.shipStationConfirmedSource;
+            if(review.publicationPolicy!=="prove_no_exposure_change"||command.physicalShipmentId===null||command.physicalShipmentItemId===null||
+              confirmed?.policy!==review.recordReviewEvidence||confirmed.authority!=="provider_closed_and_matched_carrier_possession"||
+              confirmed.scope?.shipment_id!==command.outboundShipmentId||confirmed.scope?.order_id!==command.orderId||
+              confirmed.scope?.source_id!==command.sourceShipmentItemId||confirmed.scope?.physical_id!==command.physicalShipmentId||
+              confirmed.scope?.physical_item_id!==command.physicalShipmentItemId||confirmed.provider?.order?.status!=="shipped"||
+              confirmed.provider.sourceId!==command.sourceShipmentItemId||!confirmed.carrier?.command_id||!confirmed.carrier.event_hash||
+              !/^[a-f0-9]{64}$/.test(confirmed.carrier.event_hash)||
+              !["CARRIER_DISPATCH_PROVIDER_LOOKUP_FAILED","CARRIER_DISPATCH_APPLICATION_FAILED","CARRIER_DISPATCH_PACKAGE_NOT_RESOLVED"].includes(confirmed.carrier.last_error_code||"")){
+              fail("CLAIM_DISPATCH_REVIEW_EVIDENCE_INVALID", "Exact provider and carrier review evidence requires a neutral physical source dispatch");
+            }
+            eventType="historical_shipstation_confirmed_source";authority="provider_closed_and_matched_carrier_possession";
+          }else{
+            fail("CLAIM_DISPATCH_REVIEW_EVIDENCE_INVALID", "Unknown reviewed custody evidence policy");
           }
           const event={policy:review.recordReviewEvidence,reviewHash:review.expectedHash,commandHash:receipt.commandHash,
-            sourceShipmentItemId:command.sourceShipmentItemId,inventoryTransactionId:mutation.inventoryTransactionId,
-            authority:"provider_order_closed_not_carrier_possession",proof:reviewedEvidence};
+            sourceShipmentItemId:command.sourceShipmentItemId,inventoryTransactionId:mutation.inventoryTransactionId,authority,proof:reviewedEvidence};
           await client.query(`INSERT INTO inventory.availability_claim_events
             (claim_id,event_type,from_status,to_status,evidence_payload,evidence_hash,actor,reason,occurred_at)
-            VALUES ($1,'historical_shipstation_order_closed',$2,$2,$3::jsonb,$4,$5,$6,$7)`,
-            [command.claimId,evidence.claim.status,JSON.stringify(event),digest(event),command.actor,command.reason,receipt.occurredAt]);
+            VALUES ($1,$2,$3,$3,$4::jsonb,$5,$6,$7,$8)`,
+            [command.claimId,eventType,evidence.claim.status,JSON.stringify(event),digest(event),command.actor,command.reason,receipt.occurredAt]);
         }
         if (verifyPublicationUnchanged) await verifyPublicationUnchanged();
         else await this.beforeCommit({ client, receipt: structuredClone(receipt), inventoryTransactionId: mutation.inventoryTransactionId });
