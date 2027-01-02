@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
   projectSourceRows,
   type ControlTowerSourceAdapter,
+  type ControlTowerSourcePageRequest,
   type ProjectedControlTowerWorkItem,
   type ProjectionPreview,
   type QueryClient,
@@ -131,7 +132,7 @@ async function finishSourceRun(params: {
   sourceWatermark: string | null;
   errorCode?: string | null;
   errorMessage?: string | null;
-  cursor?: { kind: "numeric_source_sweep_v1"; nextCursor: string | null; generation: number } | null;
+  cursor?: { kind: "numeric_source_sweep_v1" | "ascii_source_sweep_v1"; nextCursor: string | null; generation: number } | null;
 }): Promise<void> {
   await params.client.query(`
     UPDATE operations.control_tower_source_runs
@@ -593,6 +594,18 @@ function isNumericSourceCursor(value: unknown): value is string {
     && BigInt(value) <= BigInt("9223372036854775807");
 }
 
+function continuationKind<Row>(adapter: ControlTowerSourceAdapter<Row>) {
+  return adapter.resumeTruncatedScan === "ascii" ? "ascii_source_sweep_v1" as const : "numeric_source_sweep_v1" as const;
+}
+function isSourceCursor<Row>(adapter: ControlTowerSourceAdapter<Row>, value: unknown): value is string {
+  return adapter.resumeTruncatedScan === "ascii"
+    ? typeof value === "string" && /^[a-z][a-z0-9_:-]{1,199}$/.test(value)
+    : isNumericSourceCursor(value);
+}
+function advancesSourceCursor<Row>(adapter: ControlTowerSourceAdapter<Row>, previous: string, next: string): boolean {
+  return adapter.resumeTruncatedScan === "ascii" ? next > previous : BigInt(next) > BigInt(previous);
+}
+
 // The source advisory lock serializes the generation. DB/app wall clock ordering
 // is not authority for cursor progression; a failed transaction publishes none.
 async function readSourceContinuation<Row>(client: QueryClient, adapter: ControlTowerSourceAdapter<Row>): Promise<{ nextCursor: string | null; generation: number }> {
@@ -607,10 +620,10 @@ async function readSourceContinuation<Row>(client: QueryClient, adapter: Control
   if (value == null) return {nextCursor:null,generation:0};
   if (typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid Control Tower source continuation");
   const saved = value as { kind?: string; nextCursor?: unknown; generation?: unknown };
-  if (saved.kind !== "numeric_source_sweep_v1" || !Number.isSafeInteger(saved.generation)
+  if (saved.kind !== continuationKind(adapter) || !Number.isSafeInteger(saved.generation)
     || Number(saved.generation) < 1 || Number(saved.generation) >= Number.MAX_SAFE_INTEGER || (saved.nextCursor !== null &&
-    !isNumericSourceCursor(saved.nextCursor))) {
-    throw new Error("Invalid Control Tower numeric source continuation");
+    !isSourceCursor(adapter, saved.nextCursor))) {
+    throw new Error("Invalid Control Tower source continuation");
   }
   return {nextCursor:saved.nextCursor as string|null,generation:Number(saved.generation)};
 }
@@ -645,9 +658,12 @@ async function scanControlTowerSource<Row>(params: {
   let sourceWatermark: string | null = null;
   const errors: ProjectionPreview["errors"] = [];
   const seenCursors = new Set<string>();
+  const loadPage = params.adapter.openPagedScan
+    ? await params.adapter.openPagedScan(params.client, params.now, cursor, params.pageSize * maxPages)
+    : (page: ControlTowerSourcePageRequest) => params.adapter.loadPage(params.client, params.now, page);
 
   while (true) {
-    const page = await params.adapter.loadPage(params.client, params.now, {
+    const page = await loadPage({
       cursor,
       limit: params.pageSize,
     });
@@ -680,7 +696,7 @@ async function scanControlTowerSource<Row>(params: {
     if (!nextCursor) throw new Error(`${params.adapter.name} returned an empty next cursor`);
     if (page.rows.length === 0) throw new Error(`${params.adapter.name} returned a cursor for an empty page`);
     if (nextCursor === cursor || seenCursors.has(nextCursor) || (params.adapter.resumeTruncatedScan &&
-      (!isNumericSourceCursor(nextCursor) || (cursor !== null && BigInt(nextCursor) <= BigInt(cursor))))) {
+      (!isSourceCursor(params.adapter, nextCursor) || (cursor !== null && !advancesSourceCursor(params.adapter, cursor, nextCursor))))) {
       throw new Error(`${params.adapter.name} returned a non-advancing source cursor`);
     }
     if (pagesScanned >= maxPages) {
@@ -872,7 +888,7 @@ export async function runControlTowerSourceProjection<Row>(params: {
       sourceWatermark: preview.sourceWatermark,
       errorCode: partialErrorCode,
       errorMessage: preview.completeScan ? null : JSON.stringify(preview.errors.slice(0, 10)),
-      cursor: params.adapter.resumeTruncatedScan ? { kind: "numeric_source_sweep_v1", nextCursor: preview.continuationCursor ?? null, generation: continuation.generation+1 } : null,
+      cursor: params.adapter.resumeTruncatedScan ? { kind: continuationKind(params.adapter), nextCursor: preview.continuationCursor ?? null, generation: continuation.generation+1 } : null,
     });
     await params.client.query("COMMIT");
     transactionOpen = false;

@@ -1449,9 +1449,20 @@
               "kind": "postgres",
               "file": "server/modules/operations/__tests__/integration/control-tower-bounded-persistence.integration.test.ts",
               "caseName": "persists the real 50,000-row source budget in bounded SQL windows then advances to remaining rows"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/operations/__tests__/integration/control-tower-bounded-persistence.integration.test.ts",
+              "caseName": "streams an actual transaction-local carrier cursor once per bounded lexical segment, preserving unresolved work"
+            },
+            {
+              "kind": "bounded_model",
+              "file": "verification/carrier-collector-scan/CarrierCollectorScan.tla",
+              "configuration": "verification/carrier-collector-scan/CarrierCollectorScan.cfg",
+              "caseName": "VersionAgreement"
             }
           ],
-          "remainingProof": "Observe natural deployed source runs, committed segmented cursor progression and wrap, actual persistence and lock duration, no unseen auto-resolution and explicit partial state until a complete single snapshot is possible."
+          "remainingProof": "Observe natural deployed source runs, committed numeric and ASCII cursor progression/wrap, actual persistence and lock duration; prove no unseen auto-resolution and explicit partial state until a complete snapshot."
         }
       ]
     },

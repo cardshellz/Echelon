@@ -76,8 +76,11 @@ export interface ControlTowerSourceAdapter<Row = Record<string, unknown>> {
   sourceNamespace: string;
   sourceType: string;
   projectionVersion: number;
-  /** Opt-in only for durable, strictly ascending numeric source identities. */
-  resumeTruncatedScan?: true;
+  /** Durable continuation; true retains the numeric contract, ascii uses C collation. */
+  resumeTruncatedScan?: true | "ascii";
+  /** Open a transaction-local read cursor for a source whose page query is expensive. */
+  openPagedScan?: (client: QueryClient, now: Date, initialCursor: string | null, maxRows: number) =>
+    Promise<(page: ControlTowerSourcePageRequest) => Promise<ControlTowerSourcePage<Row>>>;
   loadPage: (
     client: QueryClient,
     now: Date,

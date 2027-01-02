@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createInventoryCutoverTestDatabase, type InventoryCutoverTestDatabase } from "../../../inventory/__tests__/fixtures/inventory-cutover-database";
 import { controlTowerFingerprint, type ControlTowerSourceAdapter, type ProjectedControlTowerWorkItem, type QueryClient } from "../../domain/control-tower-v2.domain";
-import { runControlTowerSourceProjection } from "../../infrastructure/control-tower-v2.repository";
+import { carrierTrackingSource } from "../../infrastructure/control-tower-v2.sources";
+import { previewControlTowerSource, runControlTowerSourceProjection } from "../../infrastructure/control-tower-v2.repository";
 
 const url=process.env.ECHELON_TEST_DATABASE_URL;
 const disposable=process.env.ECHELON_TEST_DATABASE_DISPOSABLE==="true";
@@ -88,6 +89,63 @@ suite.sequential("Control Tower bounded persistence and durable numeric source s
     const next=await run(2);expect(next.result).toMatchObject({status:"partial",rowsCreated:2000,rowsScanned:2000,rowsResolved:0});expect(await saved(next.result.runId)).toMatchObject({cursor:{kind:"numeric_source_sweep_v1",nextCursor:"6999",generation:5}});
   });
 
+  it("streams an actual transaction-local carrier cursor once per bounded lexical segment, preserving unresolved work",async()=>{
+    let keys=["event:999:receipt_missing"];
+    const carrier={...carrierTrackingSource,name:"carrier_cursor_fixture"};
+    let declarationCount=0,fetchCount=0,failSecondFetch=false;
+    const runCarrier=async(maxPages:number,preview=false)=>{
+      const client=await db.pool.connect();
+      try {
+        const wrapper:QueryClient={query:async<Row>(text:string,values?:unknown[])=>{
+          if(text.startsWith("DECLARE control_tower_carrier_scan")){
+            declarationCount++;
+            expect(text).toContain('ORDER BY issues.source_key COLLATE "C"');
+            // Actual PG cursor over deterministic synthetic carrier evidence; the real SQL
+            // is compared independently with keyset paging on a disposable baseline.
+            const result=await client.query(`DECLARE control_tower_carrier_scan NO SCROLL CURSOR FOR
+              SELECT key AS source_key,'carrier_tracking_receipt_missing' AS issue_code,
+              split_part(key,':',2)::bigint AS event_id,'2027-01-02T12:00:00Z'::timestamptz AS first_seen_at,
+              '2027-01-02T12:00:01Z'::timestamptz AS last_seen_at
+              FROM unnest($1::text[]) key WHERE $2::text IS NULL OR key COLLATE "C" > $2::text
+              ORDER BY key COLLATE "C" LIMIT $3::int`,[keys,values?.[3],values?.[4]]);
+            return {rows:result.rows as Row[]};
+          }
+          if(text.startsWith("FETCH FORWARD")){
+            fetchCount++;
+            if(failSecondFetch&&fetchCount===2)throw new Error("fixture fetch failure");
+          }
+          const result=await client.query(text,values);
+          return {rows:result.rows as Row[]};
+        }};
+        return preview ? await previewControlTowerSource({client:wrapper,adapter:carrier,now:now(),pageSize:2,maxPages,statementTimeoutMs:5000})
+          : await runControlTowerSourceProjection({client:wrapper,adapter:carrier,clock:now,pageSize:2,maxPages,statementTimeoutMs:5000});
+      } finally {client.release();}
+    };
+    const state=async()=>(await db.pool.query("SELECT source_key,source_status,projection_version FROM operations.control_tower_work_items WHERE source_namespace='wms.carrier_tracking_authority' ORDER BY source_key")).rows;
+    await runCarrier(2);
+    keys=["event:2:receipt_missing","event:10:receipt_missing","event:3:receipt_missing","event:1:receipt_missing","event:20:receipt_missing"];
+    declarationCount=0;fetchCount=0;
+    const first=await runCarrier(2);
+    expect(first).toMatchObject({status:"partial",rowsScanned:4,rowsCreated:4,rowsResolved:0,rowsFailed:0});
+    expect([declarationCount,fetchCount]).toEqual([1,2]);
+    expect(await saved((first as {runId:string}).runId)).toMatchObject({cursor:{kind:"ascii_source_sweep_v1",nextCursor:"event:2:receipt_missing",generation:2}});
+    const second=await runCarrier(2);
+    expect(second).toMatchObject({status:"partial",rowsScanned:1,rowsCreated:1,rowsResolved:0,rowsFailed:0});
+    expect(await saved((second as {runId:string}).runId)).toMatchObject({cursor:{kind:"ascii_source_sweep_v1",nextCursor:null,generation:3}});
+    expect((await state()).find(r=>r.source_key==="event:999:receipt_missing")?.source_status).toBe("open");
+    const before=await state();
+    declarationCount=0;fetchCount=0;failSecondFetch=true;
+    await expect(runCarrier(3)).rejects.toThrow("fixture fetch failure");
+    expect(await state()).toEqual(before);
+    failSecondFetch=false;
+    const preview=await runCarrier(3,true);
+    expect(preview).toMatchObject({completeScan:true,rowsScanned:5,rowsFailed:0});
+    expect(await state()).toEqual(before);
+    const wrap=await runCarrier(3);
+    expect(wrap).toMatchObject({status:"succeeded",rowsScanned:5,rowsResolved:1,rowsFailed:0});
+    expect(await saved((wrap as {runId:string}).runId)).toMatchObject({cursor:{kind:"ascii_source_sweep_v1",nextCursor:null,generation:4}});
+    expect((await state()).find(r=>r.source_key==="event:999:receipt_missing")).toMatchObject({source_status:"resolved",projection_version:carrierTrackingSource.projectionVersion});
+  });
   it("persists the real 50,000-row source budget in bounded SQL windows then advances to remaining rows",async()=>{
     const scale:ControlTowerSourceAdapter<number>={
       ...adapter,name:"bounded_scale_source",sourceNamespace:"test.scale",
