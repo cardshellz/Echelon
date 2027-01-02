@@ -52,13 +52,7 @@ const providerNonInventoryCutoverFixtureSql = `${fixtureSql}
   ALTER TABLE wms.outbound_shipment_items
     ADD COLUMN replacement_for_order_item_id integer,
     ADD COLUMN correction_for_shipment_item_id integer;
-  ALTER TABLE wms.physical_shipment_items
-    ADD COLUMN wms_order_item_id integer,
-    ADD COLUMN replacement_for_order_item_id integer,
-    ADD COLUMN correction_for_physical_shipment_item_id bigint,
-    ADD COLUMN package_allocation_entry_id bigint,
-    ADD COLUMN product_variant_id integer,
-    ADD COLUMN sku varchar(100);
+  ALTER TABLE wms.physical_shipment_items ADD COLUMN sku varchar(100);
   ALTER TABLE inventory.inventory_levels
     ADD COLUMN id integer,
     ADD COLUMN reserved_qty integer NOT NULL DEFAULT 0,

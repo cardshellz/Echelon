@@ -42,6 +42,8 @@ export interface PreparedChannelFulfillmentReceipt {
   readonly omsOrderId: number;
   readonly terminalReplay: boolean;
   readonly sourceEcho: boolean;
+  /** Exact channel acknowledgement of an activated allocation commercial push; carrier/Inventory remain custody owners. */
+  readonly allocatedCommercialEcho?: boolean;
   readonly physicalShipmentId: number | null;
   readonly materializationIdentity: IngressPhysicalPackageIdentity | null;
   readonly legacyWmsShipmentIds: readonly number[];
@@ -707,7 +709,9 @@ async function findExactEcho(
       item.channel_order_line_id,
       item.quantity_pushed::int AS quantity,
       physical_item.id AS physical_shipment_item_id,
-      physical_item.legacy_wms_shipment_item_id
+      physical_item.legacy_wms_shipment_item_id,
+      physical_item.package_allocation_entry_id,
+      item.package_allocation_effect_intent_id
     FROM oms.channel_fulfillment_pushes push
     JOIN oms.channel_fulfillment_push_items item
       ON item.channel_fulfillment_push_id = push.id
@@ -738,6 +742,69 @@ async function findExactEcho(
     pushId: [...pushIds][0],
   });
   return { physicalShipmentId: [...physicalIds][0], itemRows: rows };
+}
+
+/** A label-time allocation commercial confirmation is not a carrier dispatch.
+ * Validate the immutable activated outbound command and each physical item.
+ * Do not reconstruct a legacy source pointer, post inventory or assume that
+ * every package has already cleared its picked custody. The carrier owner
+ * continues its own independently visible dispatch/correction lifecycle. */
+async function isAllocatedCommercialEcho(tx: any, echo: { physicalShipmentId:number; itemRows:any[] },
+  lines: readonly ResolvedLine[]): Promise<boolean> {
+  const hasAllocated = echo.itemRows.some(row => row.package_allocation_entry_id != null || row.package_allocation_effect_intent_id != null);
+  if (!hasAllocated) return false;
+  const lineByChannelId = new Map(lines.map(line => [line.channelOrderLineId,line]));
+  const proof = rowsOf<any>(await tx.execute(sql`
+    SELECT item.id AS push_item_id, item.channel_order_line_id, item.quantity_pushed,
+      physical.id AS physical_item_id, physical.wms_order_item_id,
+      physical.product_variant_id
+    FROM oms.channel_fulfillment_push_items item
+    JOIN oms.channel_fulfillment_pushes push ON push.id=item.channel_fulfillment_push_id
+    JOIN wms.physical_shipment_items physical
+      ON physical.id=item.physical_shipment_item_id AND physical.physical_shipment_id=push.physical_shipment_id
+    JOIN wms.physical_shipments package ON package.id=physical.physical_shipment_id
+    JOIN wms.package_allocation_entries entry ON entry.id=physical.package_allocation_entry_id
+    JOIN wms.package_allocation_source_lines source ON source.id=entry.package_allocation_source_line_id
+    JOIN wms.package_allocation_effect_intents intent ON intent.id=item.package_allocation_effect_intent_id
+    WHERE push.id=${Number(echo.itemRows[0].push_id)} AND push.physical_shipment_id=${echo.physicalShipmentId}
+      AND push.push_status IN ('success','ignored') AND package.status='shipped'
+      AND physical.legacy_wms_shipment_item_id IS NULL
+      AND physical.shipment_item_purpose='customer_fulfillment'
+      AND physical.label_replacement_source_item_id IS NULL
+      AND physical.replacement_for_order_item_id IS NULL AND physical.correction_for_physical_shipment_item_id IS NULL
+      AND source.order_item_id=physical.wms_order_item_id AND source.product_variant_id=physical.product_variant_id
+      AND entry.allocation_kind='primary_transfer' AND entry.target_kind='package'
+      AND entry.quantity=physical.quantity_shipped AND item.quantity_pushed>0
+      AND item.quantity_pushed<=physical.quantity_shipped
+      AND intent.effect_type='commercial_fulfillment' AND intent.executable IS FALSE
+      AND intent.package_allocation_plan_id=entry.package_allocation_plan_id
+      AND intent.package_allocation_group_id=entry.package_allocation_group_id
+      AND intent.package_allocation_source_line_id=entry.package_allocation_source_line_id
+      AND (intent.package_allocation_package_binding_id IS NULL OR intent.package_allocation_package_binding_id=entry.package_allocation_package_binding_id)
+      AND intent.quantity>=item.quantity_pushed
+      AND EXISTS (SELECT 1 FROM oms.package_allocation_commercial_fulfillment_activations activation
+        WHERE activation.channel_fulfillment_push_id=push.id
+          AND activation.package_allocation_plan_id=intent.package_allocation_plan_id)
+    ORDER BY item.id LIMIT 101
+  `));
+  // Receipt items have one physical binding per channel line. An ambiguous
+  // multi-physical line cannot be collapsed into a single arbitrary pointer.
+  if(proof.length!==echo.itemRows.length || proof.length!==lines.length || proof.length>100 ||
+    new Set(proof.map(row=>row.channel_order_line_id)).size!==proof.length ||
+    new Set(proof.map(row=>String(row.physical_item_id))).size!==proof.length ||
+    proof.some(row=>{
+      const line=lineByChannelId.get(row.channel_order_line_id);
+      return !line || Number(row.wms_order_item_id)!==line.wmsOrderItemId ||
+        Number(row.product_variant_id)!==line.productVariantId || Number(row.quantity_pushed)!==line.quantity ||
+        !echo.itemRows.some(previous=>String(previous.physical_shipment_item_id)===String(row.physical_item_id)
+          && previous.channel_order_line_id===row.channel_order_line_id && Number(previous.quantity)===line.quantity
+          && previous.legacy_wms_shipment_item_id==null);
+    })) {
+    throw new ChannelFulfillmentIngressError("ECHO_COMMAND_CONFLICT",
+      "Package allocation commercial echo lacks exact activated physical and line evidence",
+      {physicalShipmentId:echo.physicalShipmentId});
+  }
+  return true;
 }
 
 /**
@@ -1133,6 +1200,7 @@ async function persistReceiptItems(
       || Number(actual.quantity) !== row.line.quantity
       || Number(actual.oms_order_line_id) !== row.line.omsOrderLineId
       || Number(actual.wms_order_item_id) !== row.line.wmsOrderItemId
+      || (row.allocatedCommercialEcho === true && actual.legacy_wms_shipment_item_id != null)
       || (row.legacyWmsShipmentItemId != null
         && Number(actual.legacy_wms_shipment_item_id) !== Number(row.legacyWmsShipmentItemId))
       || (row.physicalShipmentItemId != null
@@ -1495,7 +1563,8 @@ export function createChannelFulfillmentIngressRepository(
 
       const echo = await findExactEcho(tx, physicalInput, order.omsOrderId);
       if (echo) {
-        const inventoryItems = inventoryAuthority === "canonical"
+        const allocatedCommercialEcho = await isAllocatedCommercialEcho(tx,echo,lines);
+        const inventoryItems = inventoryAuthority === "canonical" && !allocatedCommercialEcho
           ? await loadCanonicalEchoInventoryItems(tx, lines, echo.itemRows.map(row => ({
               sourceShipmentItemId: positiveInteger(row.legacy_wms_shipment_item_id),
               channelOrderLineId: String(row.channel_order_line_id),
@@ -1505,6 +1574,7 @@ export function createChannelFulfillmentIngressRepository(
           const row = byChannelLine.get(line.channelOrderLineId);
           return {
             line,
+            ...(allocatedCommercialEcho ? { allocatedCommercialEcho: true } : {}),
             legacyWmsShipmentItemId: positiveInteger(row?.legacy_wms_shipment_item_id),
             physicalShipmentItemId: positiveInteger(row?.physical_shipment_item_id),
           };
@@ -1514,6 +1584,7 @@ export function createChannelFulfillmentIngressRepository(
           omsOrderId: order.omsOrderId,
           terminalReplay: false,
           sourceEcho: true,
+          ...(allocatedCommercialEcho ? { allocatedCommercialEcho: true } : {}),
           physicalShipmentId: echo.physicalShipmentId,
           materializationIdentity: null,
           legacyWmsShipmentIds: Object.freeze([]),

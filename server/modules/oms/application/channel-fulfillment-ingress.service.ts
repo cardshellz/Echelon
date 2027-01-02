@@ -391,6 +391,14 @@ export function createChannelFulfillmentIngressService(
         clock.now(),
       );
 
+      if (prepared.allocatedCommercialEcho && (!prepared.sourceEcho || prepared.physicalShipmentId == null
+        || prepared.materializationIdentity !== null || prepared.legacyWmsShipmentIds.length !== 0
+        || prepared.inventoryItems.length !== 0 || prepared.cancellationCandidates.length !== 0
+        || prepared.partialOverlapShipmentIds.length !== 0)) {
+        throw new ChannelFulfillmentIngressError("ECHO_COMMAND_CONFLICT",
+          "Activated allocation commercial echo cannot authorize inventory dispatch, materialization or cancellation",
+          {receiptId:staged.receiptId});
+      }
       if (prepared.shippingEvidenceMissing) {
         const failure = Object.freeze({
           code: "SHIPPING_ENGINE_EVIDENCE_MISSING",
@@ -483,9 +491,9 @@ export function createChannelFulfillmentIngressService(
       await dependencies.authority.projectPhysicalPackage(physicalShipmentId);
 
       if (prepared.sourceEcho) {
-        // Legacy echo preparation returns no inventory work. Canonical echoes
-        // carry exact existing sources: their recorder replays committed custody
-        // or repairs a missing posting, never creates another package or source.
+        // Legacy direct-source echoes may replay exact existing source custody.
+        // Activated allocation commercial echoes are acknowledgements only:
+        // the carrier owns independent physical dispatch and missed-pick review.
         const inventoryFailures = await recordInventory(dependencies, prepared.inventoryItems, renewLease);
         if (inventoryFailures.length > 0) {
           await recordReview(dependencies.repository, {
@@ -510,12 +518,13 @@ export function createChannelFulfillmentIngressService(
           processingStatus: "ignored",
           physicalShipmentId,
           completedAt: clock.now(),
-          metadata: Object.freeze({ sourceEcho: true }),
+          metadata: Object.freeze({ sourceEcho: true, ...(prepared.allocatedCommercialEcho ? { allocatedCommercialEcho: true, inventoryAuthority: "carrier_dispatch" } : {}) }),
         });
         logger.info({
           code: "CHANNEL_FULFILLMENT_SOURCE_ECHO_IGNORED",
           ...context,
           physicalShipmentId,
+          ...(prepared.allocatedCommercialEcho ? { allocatedCommercialEcho: true, inventoryAuthority: "carrier_dispatch" } : {}),
         });
         return Object.freeze({
           receiptId: staged.receiptId,

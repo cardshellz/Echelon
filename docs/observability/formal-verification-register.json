@@ -376,6 +376,33 @@
       "acceptance": "not_verified",
       "requirements": [
         {
+          "invariant": "A channel echo of an exact activated package-allocation commercial command only acknowledges the matching physical and commercial line, not inventory posting. No duplicate source is created or inventory dispatch replayed; independent carrier custody and missed-pick review remain authoritative.",
+          "evidence": [
+            {
+              "kind": "bounded_model",
+              "file": "verification/allocated-commercial-echo/AllocatedCommercialEcho.tla",
+              "configuration": "verification/allocated-commercial-echo/AllocatedCommercialEcho.cfg",
+              "caseName": "NoEchoInventory"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/oms/__tests__/integration/shipment-canonical-echo-preparation.integration.test.ts",
+              "caseName": "recognizes an aggregate source-level commercial intent without treating split quantity as inventory to post"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/oms/__tests__/integration/shipment-canonical-echo-preparation.integration.test.ts",
+              "caseName": "does not accept a persisted conflicting legacy binding on an allocated echo"
+            },
+            {
+              "kind": "unit",
+              "file": "server/modules/oms/__tests__/unit/channel-fulfillment-ingress.service.test.ts",
+              "caseName": "refuses an allocated commercial acknowledgement carrying an inventory command"
+            }
+          ],
+          "remainingProof": "Observe ordinary deployed exact activated channel confirmations and carrier/correction outcomes independently; historical review receipts still need separate scoped reconciliation. Do not infer physical stock posting from an ignored echo."
+        },
+        {
           "invariant": "An existing OMS line whose locked channel observation is stale is not re-resolved or written; a fresh conflicting catalog identity still fails closed. Shopify update ingestion errors retain a finite operation and classification through retry persistence.",
           "evidence": [
             {
@@ -1382,6 +1409,22 @@
             }
           ],
           "remainingProof": "Verify natural deployed snapshot refresh while work-item projection is still active. Compare generated timestamp, scope and missed-pick buckets with independent current correction evidence."
+        },
+        {
+          "invariant": "WMS reconciliation projection resolves shipment identity in the same precedence order and newest-ID tie break as the legacy query, with separate bounded index lookups per identity and exact provider ID text semantics.",
+          "evidence": [
+            {
+              "kind": "postgres",
+              "file": "server/modules/operations/__tests__/integration/control-tower-reconciliation-source.integration.test.ts",
+              "caseName": "matches the original identity oracle exactly for precedence, duplicate ties, textual IDs, missing identities and paging"
+            },
+            {
+              "kind": "postgres",
+              "file": "server/modules/operations/__tests__/integration/control-tower-reconciliation-source.integration.test.ts",
+              "caseName": "preserves a bounded index plan on a production-scale shipment relation and returns the same 250-row page"
+            }
+          ],
+          "remainingProof": "Verify deployed natural source projection latency, completeness and source watermark, including the existing source scan budget. A successful page or estimated plan alone does not establish whole-source acceptance."
         }
       ]
     },

@@ -46,15 +46,21 @@ export const channelShipmentRuntimeFixtureSql = `
   CREATE TABLE oms.channel_fulfillment_pushes (id integer PRIMARY KEY, physical_shipment_id integer,
     channel_provider text, oms_order_id bigint, channel_fulfillment_id text, push_status text);
   CREATE TABLE oms.channel_fulfillment_push_items (id integer PRIMARY KEY, channel_fulfillment_push_id integer,
-    channel_order_line_id text, quantity_pushed integer, physical_shipment_item_id integer);
+    channel_order_line_id text, quantity_pushed integer, physical_shipment_item_id integer, package_allocation_effect_intent_id bigint);
   CREATE TABLE oms.webhook_retry_queue (provider text, topic text, payload jsonb, status text,
     last_error text, updated_at timestamp);
   CREATE TABLE wms.physical_shipments (id integer PRIMARY KEY, provider text,
     provider_physical_shipment_id text, status text, tracking_number text);
   CREATE TABLE wms.physical_shipment_items (id integer PRIMARY KEY, physical_shipment_id integer,
     legacy_wms_shipment_item_id integer, fulfillment_plan_line_id integer,
-    quantity_shipped integer, shipment_item_purpose text);
+    quantity_shipped integer, shipment_item_purpose text, package_allocation_entry_id bigint, wms_order_item_id integer, product_variant_id integer, label_replacement_source_item_id integer, replacement_for_order_item_id integer, correction_for_physical_shipment_item_id bigint);
   CREATE VIEW wms.effective_physical_shipment_items AS SELECT * FROM wms.physical_shipment_items;
+  CREATE TABLE wms.package_allocation_entries(id bigint PRIMARY KEY, package_allocation_plan_id bigint, package_allocation_group_id bigint,
+    package_allocation_source_line_id bigint, package_allocation_package_binding_id bigint, quantity integer, allocation_kind text, target_kind text);
+  CREATE TABLE wms.package_allocation_source_lines(id bigint PRIMARY KEY, order_item_id integer, product_variant_id integer, source_quantity integer);
+  CREATE TABLE wms.package_allocation_effect_intents(id bigint PRIMARY KEY, package_allocation_plan_id bigint, package_allocation_group_id bigint,
+    package_allocation_source_line_id bigint, package_allocation_package_binding_id bigint, quantity integer, effect_type text, executable boolean);
+  CREATE TABLE oms.package_allocation_commercial_fulfillment_activations(channel_fulfillment_push_id bigint, package_allocation_plan_id bigint);
   CREATE TABLE wms.fulfillment_plan_lines (id integer PRIMARY KEY, oms_order_line_id bigint);
   CREATE TABLE wms.outbound_shipments (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     order_id integer, channel_id integer, external_fulfillment_id text, source text, status text,
@@ -78,7 +84,7 @@ export const channelShipmentRuntimeSeedSql = `
         oms.channel_fulfillment_receipts, oms.channel_fulfillment_receipt_items, oms.webhook_retry_queue,
         wms.outbound_shipment_items, wms.outbound_shipments, wms.physical_shipment_items,
         wms.physical_shipments, wms.fulfillment_plan_lines, oms.channel_fulfillment_push_items,
-        oms.channel_fulfillment_pushes, wms.reconciliation_exceptions RESTART IDENTITY;
+        oms.channel_fulfillment_pushes, wms.reconciliation_exceptions, wms.package_allocation_entries, wms.package_allocation_source_lines, wms.package_allocation_effect_intents, oms.package_allocation_commercial_fulfillment_activations RESTART IDENTITY;
       INSERT INTO inventory.availability_runtime_authority VALUES (true,'legacy',1,NULL);
       INSERT INTO channels.channels VALUES (36,'shopify');
       INSERT INTO catalog.product_variants VALUES (30,true,true);
